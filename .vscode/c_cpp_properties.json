@@ -1,0 +1,21 @@
+{
+  "version": 4,
+  "configurations": [
+    {
+      "name": "Linux",
+      "includePath": [
+        "${workspaceFolder}/flash-attention-minimal/**",
+        "/home/czw_ubuntu_wsl/miniconda3/envs/flash/include/python3.10",
+        "/home/czw_ubuntu_wsl/miniconda3/envs/flash/lib/python3.10/site-packages/torch/include",
+        "/home/czw_ubuntu_wsl/miniconda3/envs/flash/lib/python3.10/site-packages/torch/include/torch/csrc/api/include",
+        "/home/czw_ubuntu_wsl/miniconda3/envs/flash/lib/python3.10/site-packages/torch/include/TH",
+        "/home/czw_ubuntu_wsl/miniconda3/envs/flash/lib/python3.10/site-packages/torch/include/THC"
+      ],
+      "defines": [],
+      "compilerPath": "/usr/bin/g++",
+      "cStandard": "c11",
+      "cppStandard": "c++17",
+      "intelliSenseMode": "linux-gcc-x64"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(///wsl.localhost/Ubuntu-22.04//**)",
+      "Bash(unzip -o \"/mnt/c/Users/Calibrum/Desktop/cuda/user-profile.skill\" -d user-profile-extract)",
+      "WebFetch(domain:github.com)",
+      "Read(//c/Users/Calibrum/miniconda3/envs/**)",
+      "Read(//c/Users/Calibrum/anaconda3/envs/**)",
+      "Read(//c/Users/Calibrum/**)",
+      "PowerShell(Get-ChildItem \"HKLM:\\\\SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts\" | Where-Object { $_.Name -match \"Cascadia\" }; Get-ChildItem \"HKCU:\\\\SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts\" | Where-Object { $_.Name -match \"Cascadia\" })"
+    ]
+  }
+}
