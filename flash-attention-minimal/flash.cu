@@ -1,9 +1,10 @@
 #include <torch/types.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <nvToolsExt.h>
 
 __global__
-void forward_kernel(const float* Q, const float* K, const float* V, const int N, const int d,
+void forward_kernel_v2(const float* Q, const float* K, const float* V, const int N, const int d,
                     const int Tc, const int Tr, const int Bc, const int Br, const float softmax_scale,
                     float* l, float *m, float* O) {
     int tx = threadIdx.x;
@@ -105,15 +106,21 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     const int sram_size = (3 * Bc * d * sizeof(float)) + (Bc * Br * sizeof(float));
     int max_sram_size;
     cudaDeviceGetAttribute(&max_sram_size, cudaDevAttrMaxSharedMemoryPerBlock, 0);
-    printf("Max shared memory: %d, requested shared memory: %d \\n", max_sram_size, sram_size);
+    static bool printed_sram_info = false;
+    if (!printed_sram_info) {
+        printf("Max shared memory: %d, requested shared memory: %d\n", max_sram_size, sram_size);
+        printed_sram_info = true;
+    }
 
     dim3 grid_dim(B, nh);  // batch_size x num_heads
     dim3 block_dim(Bc);  // Bc threads per block
 
-    forward_kernel<<<grid_dim, block_dim, sram_size>>>(
+    nvtxRangePushA("minimal_attn_forward");
+    forward_kernel_v2<<<grid_dim, block_dim, sram_size>>>(
         Q.data_ptr<float>(), K.data_ptr<float>(), V.data_ptr<float>(),
         N, d, Tc, Tr, Bc, Br, softmax_scale,
         l.data_ptr<float>(), m.data_ptr<float>(), O.data_ptr<float>()
     );
+    nvtxRangePop();
     return O;
 }

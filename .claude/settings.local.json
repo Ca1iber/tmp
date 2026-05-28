@@ -7,7 +7,8 @@
       "Read(//c/Users/Calibrum/miniconda3/envs/**)",
       "Read(//c/Users/Calibrum/anaconda3/envs/**)",
       "Read(//c/Users/Calibrum/**)",
-      "PowerShell(Get-ChildItem \"HKLM:\\\\SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts\" | Where-Object { $_.Name -match \"Cascadia\" }; Get-ChildItem \"HKCU:\\\\SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts\" | Where-Object { $_.Name -match \"Cascadia\" })"
+      "PowerShell(Get-ChildItem \"HKLM:\\\\SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts\" | Where-Object { $_.Name -match \"Cascadia\" }; Get-ChildItem \"HKCU:\\\\SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts\" | Where-Object { $_.Name -match \"Cascadia\" })",
+      "Bash(bash *)"
     ]
   }
 }
