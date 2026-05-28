@@ -28,6 +28,10 @@ v = torch.randn(batch_size, n_head, seq_len, head_embd).cuda()
 NUM_WARMUP = 5
 NUM_RUNS = 75
 
+if os.environ.get('MEASURE_KERNEL_TIME') == '1':
+    os.environ.setdefault('MEASURE_KERNEL_SKIP', str(NUM_WARMUP))
+    os.environ.setdefault('MEASURE_KERNEL_ITERS', str(NUM_RUNS))
+
 # Warmup
 print(f"Warming up ({NUM_WARMUP} runs)...")
 for _ in range(NUM_WARMUP):
@@ -50,11 +54,3 @@ for _ in range(NUM_RUNS):
 avg_time_us = total_time_us / NUM_RUNS
 print(f"Average time: {avg_time_us:.2f} us ({avg_time_us / 1000:.3f} ms)")
 
-# Profile the last run
-print(f"\n=== profiling minimal flash attention (last run) ===")
-if os.environ.get('SKIP_TORCH_PROFILER') == '1':
-    print("Skipping torch profiler (SKIP_TORCH_PROFILER=1).")
-else:
-    with torch.autograd.profiler.profile(use_cuda=True) as prof:
-        minimal_result = minimal_attn.forward(q, k, v)
-    print(prof.key_averages().table(sort_by='cuda_time_total', row_limit=10))

@@ -2,6 +2,16 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <nvToolsExt.h>
+#include <cstdlib>
+
+static int get_env_int(const char* name, int default_value) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') {
+        return default_value;
+    }
+    int parsed = std::atoi(value);
+    return parsed >= 0 ? parsed : default_value;
+}
 
 __global__
 void forward_kernel_v2(const float* Q, const float* K, const float* V, const int N, const int d,
@@ -115,6 +125,43 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     dim3 grid_dim(B, nh);  // batch_size x num_heads
     dim3 block_dim(Bc);  // Bc threads per block
 
+    const char* measure_env = std::getenv("MEASURE_KERNEL_TIME");
+    const bool measure_kernel_time = (measure_env != nullptr) && (measure_env[0] == '1');
+    static bool timing_configured = false;
+    static int warmup_skip = 0;
+    static int target_launches = 1;
+    static int total_launches = 0;
+    static int timed_launches = 0;
+    static double total_us = 0.0;
+    static bool printed_kernel_time = false;
+    static cudaEvent_t start_event;
+    static cudaEvent_t stop_event;
+    static bool events_ready = false;
+
+    if (measure_kernel_time && !timing_configured) {
+        warmup_skip = get_env_int("MEASURE_KERNEL_SKIP", 0);
+        target_launches = get_env_int("MEASURE_KERNEL_ITERS", 1);
+        if (target_launches < 1) {
+            target_launches = 1;
+        }
+        timing_configured = true;
+    }
+
+    const bool should_time = measure_kernel_time
+        && !printed_kernel_time
+        && total_launches >= warmup_skip
+        && timed_launches < target_launches;
+
+    if (measure_kernel_time && !events_ready) {
+        cudaEventCreate(&start_event);
+        cudaEventCreate(&stop_event);
+        events_ready = true;
+    }
+
+    if (should_time) {
+        cudaEventRecord(start_event);
+    }
+
     nvtxRangePushA("minimal_attn_forward");
     forward_kernel_v2<<<grid_dim, block_dim, sram_size>>>(
         Q.data_ptr<float>(), K.data_ptr<float>(), V.data_ptr<float>(),
@@ -122,5 +169,23 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
         l.data_ptr<float>(), m.data_ptr<float>(), O.data_ptr<float>()
     );
     nvtxRangePop();
+
+    if (should_time) {
+        cudaEventRecord(stop_event);
+        cudaEventSynchronize(stop_event);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, start_event, stop_event);
+        total_us += static_cast<double>(ms) * 1000.0;
+        timed_launches += 1;
+        if (timed_launches == target_launches) {
+            double avg_us = total_us / static_cast<double>(target_launches);
+            printf("Kernel runtime avg (forward_kernel_v2, %d launches): %.3f us\n", target_launches, avg_us);
+            printed_kernel_time = true;
+        }
+    }
+
+    if (measure_kernel_time) {
+        total_launches += 1;
+    }
     return O;
 }
