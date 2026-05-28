@@ -34,63 +34,82 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
     float* Vj = &sram[tile_size * 2];
     float* S = &sram[tile_size * 3];
 
-    for (int j = 0; j < Tc; j++) {
+    // FA2: outer loop over Q blocks, inner loop over K/V blocks
+    // O accumulates in registers across all K/V blocks, written to HBM once at the end
+    float O_reg[64];  // per-thread accumulator for O row (max d=64)
 
-        // Load Kj, Vj to SRAM 每个线程 tx 负责从 gmem 搬长度为 d 的元素到 smem
+    for (int i = 0; i < Tr; i++) {
+
+        // Load Qi to SRAM (once per Q block)
         for (int x = 0; x < d; x++) {
-            Kj[(tx * d) + x] = K[qkv_offset + (tile_size * j) + (tx * d) + x]; // 当前 block 负责的(batch, head)起点 + 跳到第 j 个 K block + 跳到当前 thread 负责的那一行的第 x 列
-            Vj[(tx * d) + x] = V[qkv_offset + (tile_size * j) + (tx * d) + x]; // 
+            Qi[(tx * d) + x] = Q[qkv_offset + (tile_size * i) + (tx * d) + x];
         }
-        __syncthreads();  // such that the inner loop can use the correct Kj, Vj
+        __syncthreads();
 
-        for (int i = 0; i < Tr; i++)  {
+        // FA2: initialize O, l, m in registers (not from HBM)
+        float row_m = -INFINITY;
+        float row_l = 0.0f;
+        for (int x = 0; x < d; x++) {
+            O_reg[x] = 0.0f;
+        }
 
-            // Load Qi to SRAM, l and m to registers 每个线程负责搬长度为 d 的元素到 smem
+        // Inner loop over K/V blocks
+        for (int j = 0; j < Tc; j++) {
+
+            // Load Kj, Vj to SRAM
             for (int x = 0; x < d; x++) {
-                Qi[(tx * d) + x] = Q[qkv_offset + (tile_size * i) + (tx * d) + x];
+                Kj[(tx * d) + x] = K[qkv_offset + (tile_size * j) + (tx * d) + x];
+                Vj[(tx * d) + x] = V[qkv_offset + (tile_size * j) + (tx * d) + x];
             }
-            float row_m_prev = m[lm_offset + (Br * i) + tx];    // 初始化为 -Inf，以便任何真实算出来的 score row—max 都大于 -Inf
-            float row_l_prev = l[lm_offset + (Br * i) + tx];    // 初始化为 0 
+            __syncthreads();
 
-            // S = QK^T, row_m = rowmax(S)
-            float row_m = -INFINITY;
-            for (int y = 0; y < Bc; y++) {                  // 外循环用来算一行 S 的点积
+            // S = QK^T, find rowmax
+            float row_m_new = -INFINITY;
+            for (int y = 0; y < Bc; y++) {
                 float sum = 0;
-                for (int x = 0; x < d; x++) {               // 内循环计算点积
+                for (int x = 0; x < d; x++) {
                     sum += Qi[(tx * d) + x] * Kj[(y * d) + x];
                 }
-                sum *= softmax_scale; // softmax_scale = 1 / sqrt(d)，sum *= softmax_scale 就是 sum /= sqrt(d)
+                sum *= softmax_scale;
                 S[(Bc * tx) + y] = sum;
-
-                if (sum > row_m)
-                    row_m = sum;
+                if (sum > row_m_new)
+                    row_m_new = sum;
             }
 
-            // P = exp(S - row_m), row_l = rowsum(P)
-            float row_l = 0;
+            // P_tilde = exp(S - row_m_new), row_l_new = rowsum(P_tilde)
+            float row_l_new = 0.0f;
             for (int y = 0; y < Bc; y++) {
-                S[(Bc * tx) + y] = __expf(S[(Bc * tx) + y] - row_m);  // 点积 - rowmax => 做指数
-                row_l += S[(Bc * tx) + y];      // 当前线程这一行 d 个 exp(score - max) 之和
+                S[(Bc * tx) + y] = __expf(S[(Bc * tx) + y] - row_m_new);
+                row_l_new += S[(Bc * tx) + y];
             }
 
-            // Compute new m and l
-            float row_m_new = max(row_m_prev, row_m);
-            float row_l_new = (__expf(row_m_prev - row_m_new) * row_l_prev) + (__expf(row_m - row_m_new) * row_l);
-
-            // Write O, l, m to HBM
+            // FA2: rescale old O by exp(row_m - row_m_new)
+            float scale_old = __expf(row_m - row_m_new);
             for (int x = 0; x < d; x++) {
-                float pv = 0;  // Pij * Vj
+                O_reg[x] = scale_old * O_reg[x];
+            }
+
+            // FA2: accumulate P_tilde * V into O (no normalization yet)
+            for (int x = 0; x < d; x++) {
+                float pv = 0;
                 for (int y = 0; y < Bc; y++) {
                     pv += S[(Bc * tx) + y] * Vj[(y * d) + x];
                 }
-                O[qkv_offset + (tile_size * i) + (tx * d) + x] = (1 / row_l_new) \
-                    * ((row_l_prev * __expf(row_m_prev - row_m_new) * O[qkv_offset + (tile_size * i) + (tx * d) + x]) \
-                    + (__expf(row_m - row_m_new) * pv));
+                float scale_curr = __expf(row_m_new - row_m_new);  // = 1.0
+                O_reg[x] += pv;  // exp(0) = 1, so just add pv
             }
-            m[lm_offset + (Br * i) + tx] = row_m_new;
-            l[lm_offset + (Br * i) + tx] = row_l_new;
+
+            // Update global accumulators
+            row_l = (__expf(row_m - row_m_new) * row_l) + row_l_new;
+            row_m = row_m_new;
         }
-        __syncthreads();  // otherwise, thread can use the wrong Kj, Vj in inner loop
+
+        // FA2: final normalization — O = O_reg / row_l, write to HBM once
+        for (int x = 0; x < d; x++) {
+            O[qkv_offset + (tile_size * i) + (tx * d) + x] = O_reg[x] / row_l;
+        }
+        m[lm_offset + (Br * i) + tx] = row_m;
+        l[lm_offset + (Br * i) + tx] = row_m + __logf(row_l);  // logsumexp for backward
     }
 }
 
