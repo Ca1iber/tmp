@@ -48,13 +48,14 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
 
     for (int i = 0; i < Tr; i++) {
 
-        // Load Qi to SRAM (once per Q block)
-        for (int x = 0; x < d; x++) {
-            Qi[tx * Q_stride + x] = Q[qkv_offset + (tile_size * i) + (tx * d) + x];;
-            // 第 tx 个 thread 搬 Qi 的第 tx 行，这个 Qi 的行来自 HBM 中校准后的第 i 个 Q_tile 中的第 tx 行
-            // Qi 的形状是 Br × d, 既然一个 tx 要搬运一行，那就得加一个 tx * d 的偏移来指明第 tx 个 thread 应该将搬过来的数据存到 SRAM 中的第 tx 行
-            // 那这一行数据又从哪里取，从校准后的第 i 个 Q_tile 对应的第 tx 行中取
-            // 这样就取到了用来计算 Br × Bc 大小的 S, 占总 S 大小的 1 / a; a = N / Br × N / Bc = 2 × 2 = 4
+        // Load Qi to SRAM via float4 (coalesced HBM read)
+        const int Qi_tile_offset = qkv_offset + (tile_size * i);
+        for (int x = 0; x < d; x += 4) {
+            float4 q_val = reinterpret_cast<const float4*>(Q)[(Qi_tile_offset + tx * d + x) / 4];
+            Qi[tx * Q_stride + x + 0] = q_val.x;
+            Qi[tx * Q_stride + x + 1] = q_val.y;
+            Qi[tx * Q_stride + x + 2] = q_val.z;
+            Qi[tx * Q_stride + x + 3] = q_val.w;
         }
         __syncthreads();
 
@@ -68,11 +69,19 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
         // Inner loop over K/V blocks
         for (int j = 0; j < Tc; j++) {
 
-            // Load Kj, Vj to SRAM
-            for (int x = 0; x < d; x++) {
-                Kj[tx * K_stride + x] = K[qkv_offset + (tile_size * j) + (tx * d) + x];  // bank conflict fixed
-                Vj[tx * V_stride + x] = V[qkv_offset + (tile_size * j) + (tx * d) + x];
-                // Kj, Vj 的加载同 Qi 
+            // Load Kj, Vj to SRAM via float4 (coalesced HBM read)
+            const int KV_tile_offset = qkv_offset + (tile_size * j);
+            for (int x = 0; x < d; x += 4) {
+                float4 k_val = reinterpret_cast<const float4*>(K)[(KV_tile_offset + tx * d + x) / 4];
+                float4 v_val = reinterpret_cast<const float4*>(V)[(KV_tile_offset + tx * d + x) / 4];
+                Kj[tx * K_stride + x + 0] = k_val.x;
+                Kj[tx * K_stride + x + 1] = k_val.y;
+                Kj[tx * K_stride + x + 2] = k_val.z;
+                Kj[tx * K_stride + x + 3] = k_val.w;
+                Vj[tx * V_stride + x + 0] = v_val.x;
+                Vj[tx * V_stride + x + 1] = v_val.y;
+                Vj[tx * V_stride + x + 2] = v_val.z;
+                Vj[tx * V_stride + x + 3] = v_val.w;
             }
             __syncthreads();
 
@@ -138,9 +147,15 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
             row_m = row_m_new;
         }
 
-        // FA2: final normalization — O = O_reg / row_l, write to HBM once
-        for (int x = 0; x < d; x++) {
-            O[qkv_offset + (tile_size * i) + (tx * d) + x] = O_reg[x] / row_l;
+        // FA2: final normalization — O_reg / row_l, write to HBM via float4 (coalesced)
+        const int O_tile_offset = qkv_offset + (tile_size * i);
+        for (int x = 0; x < d; x += 4) {
+            reinterpret_cast<float4*>(O)[(O_tile_offset + tx * d + x) / 4] = make_float4(
+                O_reg[x + 0] / row_l,
+                O_reg[x + 1] / row_l,
+                O_reg[x + 2] / row_l,
+                O_reg[x + 3] / row_l
+            );
         }
         m[lm_offset + (Br * i) + tx] = row_m;
         l[lm_offset + (Br * i) + tx] = row_m + __logf(row_l);  // logsumexp for backward
