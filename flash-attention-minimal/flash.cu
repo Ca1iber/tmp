@@ -26,13 +26,21 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
     // QKVO => 每个 token 有 d 维向量
     // l, m => 每个 token 只需要 1 个标量
                         
-    // Define SRAM for Q,K,V,S
+    // Define SRAM for Q,K,V,S with padded strides to avoid bank conflicts
     extern __shared__ float sram[];
-    int tile_size = Bc * d;  // size of Qi, Kj, Vj => Bc = Br
+    const int Q_stride = d + 1;
+    const int K_stride = d + 1;
+    const int V_stride = d + 1;
+    const int S_stride = Bc + 1;
+    const int Qi_sram = Bc * Q_stride;
+    const int Kj_sram = Bc * K_stride;
+    const int Vj_sram = Bc * V_stride;
+    const int S_sram  = Bc * S_stride;
+    const int tile_size = Bc * d;  // HBM stride, no padding
     float* Qi = sram;
-    float* Kj = &sram[tile_size];
-    float* Vj = &sram[tile_size * 2];
-    float* S = &sram[tile_size * 3];
+    float* Kj = &sram[Qi_sram];
+    float* Vj = &sram[Qi_sram + Kj_sram];
+    float* S  = &sram[Qi_sram + Kj_sram + Vj_sram];
 
     // FA2: outer loop over Q blocks, inner loop over K/V blocks
     // O accumulates in registers across all K/V blocks, written to HBM once at the end
@@ -42,7 +50,11 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
 
         // Load Qi to SRAM (once per Q block)
         for (int x = 0; x < d; x++) {
-            Qi[(tx * d) + x] = Q[qkv_offset + (tile_size * i) + (tx * d) + x];
+            Qi[tx * Q_stride + x] = Q[qkv_offset + (tile_size * i) + (tx * d) + x];;
+            // 第 tx 个 thread 搬 Qi 的第 tx 行，这个 Qi 的行来自 HBM 中校准后的第 i 个 Q_tile 中的第 tx 行
+            // Qi 的形状是 Br × d, 既然一个 tx 要搬运一行，那就得加一个 tx * d 的偏移来指明第 tx 个 thread 应该将搬过来的数据存到 SRAM 中的第 tx 行
+            // 那这一行数据又从哪里取，从校准后的第 i 个 Q_tile 对应的第 tx 行中取
+            // 这样就取到了用来计算 Br × Bc 大小的 S, 占总 S 大小的 1 / a; a = N / Br × N / Bc = 2 × 2 = 4
         }
         __syncthreads();
 
@@ -58,31 +70,53 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
 
             // Load Kj, Vj to SRAM
             for (int x = 0; x < d; x++) {
-                Kj[(tx * d) + x] = K[qkv_offset + (tile_size * j) + (tx * d) + x];
-                Vj[(tx * d) + x] = V[qkv_offset + (tile_size * j) + (tx * d) + x];
+                Kj[tx * K_stride + x] = K[qkv_offset + (tile_size * j) + (tx * d) + x];  // bank conflict fixed
+                Vj[tx * V_stride + x] = V[qkv_offset + (tile_size * j) + (tx * d) + x];
+                // Kj, Vj 的加载同 Qi 
             }
             __syncthreads();
 
             // S = QK^T, find rowmax
             float row_m_new = -INFINITY;
-            for (int y = 0; y < Bc; y++) {
+            for (int y = 0; y < Bc; y++) {          // 外循环：第 tx 个线程重复 y 次操作，将自己负责的这一行 Qi 和 32 行 Kj 相乘算点积，一个循环就是第 y 行
                 float sum = 0;
                 for (int x = 0; x < d; x++) {
-                    sum += Qi[(tx * d) + x] * Kj[(y * d) + x];
+                    sum += Qi[tx * Q_stride + x] * Kj[y * K_stride + x];  // 42% warp stall sampling
+                    /*
+                        tx=0:  Qi[0*64 + x]    → shared memory word 地址 (0*64+x)   → bank = (0+x)%32 = x
+                        tx=1:  Qi[1*64 + x]    → word 地址 (64+x)                   → bank = (64+x)%32 = x
+                        tx=2:  Qi[2*64 + x]    → word 地址 (128+x)                  → bank = (128+x)%32 = x
+                        ...
+                        tx=31: Qi[31*64 + x]   → bank = x
+
+                        32 个线程全部打到 bank x 上，32-way bank conflict。 本该 1 拍的 shared memory 读，被串行化成 32 拍。
+                    */
+                   /*
+                        Shared Load Bank Conflicts      Est. Local Speedup: 93.96%
+                        Shared Store Bank Conflicts     Est. Local Speedup: 96.90%
+                        l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum    9.82992e+07
+                        l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum    5.35728e+06
+                   */
+                  /*
+                        l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum    24019
+                        l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum    7776
+                  */
                 }
                 sum *= softmax_scale;
-                S[(Bc * tx) + y] = sum;
+                S[tx * S_stride + y] = sum;     // st conflict fixed 
                 if (sum > row_m_new)
                     row_m_new = sum;
             }
-
+            
+            // online softmax 的两步，取 exp 然后求和
             // P_tilde = exp(S - row_m_new), row_l_new = rowsum(P_tilde)
             float row_l_new = 0.0f;
             for (int y = 0; y < Bc; y++) {
-                S[(Bc * tx) + y] = __expf(S[(Bc * tx) + y] - row_m_new);
-                row_l_new += S[(Bc * tx) + y];
+                S[tx * S_stride + y] = __expf(S[tx * S_stride + y] - row_m_new);
+                row_l_new += S[tx * S_stride + y];
             }
 
+            // 把之前 tile 累积的 O 从旧的数值空间平移到新 tile 的数值空间
             // FA2: rescale old O by exp(row_m - row_m_new)
             float scale_old = __expf(row_m - row_m_new);
             for (int x = 0; x < d; x++) {
@@ -93,7 +127,7 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
             for (int x = 0; x < d; x++) {
                 float pv = 0;
                 for (int y = 0; y < Bc; y++) {
-                    pv += S[(Bc * tx) + y] * Vj[(y * d) + x];
+                    pv += S[tx * S_stride + y] * Vj[y * V_stride + x];      // 42% warp stall sampling
                 }
                 float scale_curr = __expf(row_m_new - row_m_new);  // = 1.0
                 O_reg[x] += pv;  // exp(0) = 1, so just add pv
@@ -131,8 +165,8 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     torch::Device device(torch::kCUDA);
     l = l.to(device); m = m.to(device);
 
-    // Calculate SRAM size needed per block
-    const int sram_size = (3 * Bc * d * sizeof(float)) + (Bc * Br * sizeof(float));
+    // Calculate SRAM size needed per block (padded strides to avoid bank conflict)
+    const int sram_size = (3 * Bc * (d + 1) + Bc * (Bc + 1)) * sizeof(float);
     int max_sram_size;
     cudaDeviceGetAttribute(&max_sram_size, cudaDevAttrMaxSharedMemoryPerBlock, 0);
     static bool printed_sram_info = false;
