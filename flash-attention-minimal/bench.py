@@ -54,3 +54,21 @@ for _ in range(NUM_RUNS):
 avg_time_us = total_time_us / NUM_RUNS
 print(f"Average time: {avg_time_us:.2f} us ({avg_time_us / 1000:.3f} ms)")
 
+import torch.nn.functional as F
+torch.cuda.synchronize()
+for _ in range(NUM_WARMUP):
+    F.scaled_dot_product_attention(q, k, v)
+torch.cuda.synchronize()
+
+total_sdpa_us = 0.0
+for _ in range(NUM_RUNS):
+    start.record()
+    F.scaled_dot_product_attention(q, k, v)
+    end.record()
+    torch.cuda.synchronize()
+    total_sdpa_us += start.elapsed_time(end) * 1000
+
+sdpa_avg = total_sdpa_us / NUM_RUNS
+print(f"PyTorch SDPA:     {sdpa_avg:.2f} us ({sdpa_avg / 1000:.3f} ms)")
+print(f"Speedup vs SDPA:  {sdpa_avg / avg_time_us:.2f}x")
+

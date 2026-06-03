@@ -59,7 +59,7 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
      * O_reg 大小为 N_SUB_D (16)，而不是 d (64)：
      * 每个线程只累积自己负责的 d 段，减少寄存器压力
      */
-    float O_reg[64];  // 实际只用前 N_SUB_D 个 (16)
+    float O_reg[16];  // 实际只用前 N_SUB_D 个 (16)
 
     for (int i = 0; i < Tr; i++) {
 
@@ -69,11 +69,12 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
          */
         const int Qi_tile_offset = qkv_offset + (tile_size * i);
         for (int x = 0; x < N_SUB_D; x += 4) {
-            float4 q_val = reinterpret_cast<const float4*>(Q)[(Qi_tile_offset + row * d + sub_lane * N_SUB_D + x) / 4];
-            Qi[row * Q_stride + sub_lane * N_SUB_D + x + 0] = q_val.x;
-            Qi[row * Q_stride + sub_lane * N_SUB_D + x + 1] = q_val.y;
-            Qi[row * Q_stride + sub_lane * N_SUB_D + x + 2] = q_val.z;
-            Qi[row * Q_stride + sub_lane * N_SUB_D + x + 3] = q_val.w;
+            const int col = x * THREADS_PER_ROW + sub_lane * 4;
+            float4 q_val = reinterpret_cast<const float4*>(Q)[(Qi_tile_offset + row * d + col) / 4];
+            Qi[row * Q_stride + col + 0] = q_val.x;
+            Qi[row * Q_stride + col + 1] = q_val.y;
+            Qi[row * Q_stride + col + 2] = q_val.z;
+            Qi[row * Q_stride + col + 3] = q_val.w;
         }
         __syncthreads();
 
@@ -93,16 +94,17 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
              */
             const int KV_tile_offset = qkv_offset + (tile_size * j);
             for (int x = 0; x < N_SUB_D; x += 4) {
-                float4 k_val = reinterpret_cast<const float4*>(K)[(KV_tile_offset + row * d + sub_lane * N_SUB_D + x) / 4];
-                float4 v_val = reinterpret_cast<const float4*>(V)[(KV_tile_offset + row * d + sub_lane * N_SUB_D + x) / 4];
-                Kj[row * K_stride + sub_lane * N_SUB_D + x + 0] = k_val.x;
-                Kj[row * K_stride + sub_lane * N_SUB_D + x + 1] = k_val.y;
-                Kj[row * K_stride + sub_lane * N_SUB_D + x + 2] = k_val.z;
-                Kj[row * K_stride + sub_lane * N_SUB_D + x + 3] = k_val.w;
-                Vj[row * V_stride + sub_lane * N_SUB_D + x + 0] = v_val.x;
-                Vj[row * V_stride + sub_lane * N_SUB_D + x + 1] = v_val.y;
-                Vj[row * V_stride + sub_lane * N_SUB_D + x + 2] = v_val.z;
-                Vj[row * V_stride + sub_lane * N_SUB_D + x + 3] = v_val.w;
+                const int col = x * THREADS_PER_ROW + sub_lane * 4;
+                float4 k_val = reinterpret_cast<const float4*>(K)[(KV_tile_offset + row * d + col) / 4];
+                float4 v_val = reinterpret_cast<const float4*>(V)[(KV_tile_offset + row * d + col) / 4];
+                Kj[row * K_stride + col + 0] = k_val.x;
+                Kj[row * K_stride + col + 1] = k_val.y;
+                Kj[row * K_stride + col + 2] = k_val.z;
+                Kj[row * K_stride + col + 3] = k_val.w;
+                Vj[row * V_stride + col + 0] = v_val.x;
+                Vj[row * V_stride + col + 1] = v_val.y;
+                Vj[row * V_stride + col + 2] = v_val.z;
+                Vj[row * V_stride + col + 3] = v_val.w;
             }
             __syncthreads();
 
