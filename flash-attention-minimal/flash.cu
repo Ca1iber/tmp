@@ -62,7 +62,7 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
     const int row = tx / THREADS_PER_ROW;      // 当前线程负责的 Q/V/K 行
     const int sub_lane = tx % THREADS_PER_ROW; // 当前线程在 d 维段的编号 (0~3)
 
-    // 定义 Q/K/V/S 的 shared memory 布局；Q/K/V 按 sub_lane 分段并加 padding，用来打散计算阶段的 shared load bank conflict。
+    // Define SRAM for Q,K,V,S. Q/K/V use per-sub-lane padding to avoid segment-stride bank conflicts.
     extern __shared__ float sram[];
     const int Q_sub_stride = N_SUB_D + 1;
     const int K_sub_stride = N_SUB_D + 1;
@@ -105,10 +105,18 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
             const int q_seg = col / N_SUB_D;
             const int q_seg_col = col - q_seg * N_SUB_D;
             const int q_smem = row * Q_row_stride + q_seg * Q_sub_stride + q_seg_col;
-            Qi[q_smem + 0] = q0;
-            Qi[q_smem + 1] = q1;
-            Qi[q_smem + 2] = q2;
-            Qi[q_smem + 3] = q3;
+            const int q_off0 = sub_lane;
+            const int q_off1 = (sub_lane + 1) & 3;
+            const int q_off2 = (sub_lane + 2) & 3;
+            const int q_off3 = (sub_lane + 3) & 3;
+            const float q_val0 = (q_off0 == 0) ? q0 : ((q_off0 == 1) ? q1 : ((q_off0 == 2) ? q2 : q3));
+            const float q_val1 = (q_off1 == 0) ? q0 : ((q_off1 == 1) ? q1 : ((q_off1 == 2) ? q2 : q3));
+            const float q_val2 = (q_off2 == 0) ? q0 : ((q_off2 == 1) ? q1 : ((q_off2 == 2) ? q2 : q3));
+            const float q_val3 = (q_off3 == 0) ? q0 : ((q_off3 == 1) ? q1 : ((q_off3 == 2) ? q2 : q3));
+            Qi[q_smem + q_off0] = q_val0;
+            Qi[q_smem + q_off1] = q_val1;
+            Qi[q_smem + q_off2] = q_val2;
+            Qi[q_smem + q_off3] = q_val3;
             /**
              * v8 baseline scalar-load pattern was:
              *   instruction 1: Q[0], Q[4], Q[8], Q[12]
@@ -148,9 +156,6 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
                 const int k_smem = row * K_row_stride + kv_seg * K_sub_stride + kv_seg_col;
                 const int v_smem = row * V_row_stride + kv_seg * V_sub_stride + kv_seg_col;
                 /**
-                 * x = 0 时，K/V shared store 在一个 warp 内的 bank 分布如下：
-                 * tx0-3 这一行内部不冲突，但跨 row 会重复命中同一批 bank。
-                 *
                  *   row0:  0,  4,  8, 12
                      row1:  4,  8, 12, 16
                      row2:  8, 12, 16, 20
@@ -160,14 +165,23 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
                      row6: 24, 28,  0,  4
                      row7: 28,  0,  4,  8
                  */
-                Kj[k_smem + 0] = k0;
-                Kj[k_smem + 1] = k1;
-                Kj[k_smem + 2] = k2;
-                Kj[k_smem + 3] = k3;
-                Vj[v_smem + 0] = v0;
-                Vj[v_smem + 1] = v1;
-                Vj[v_smem + 2] = v2;
-                Vj[v_smem + 3] = v3;
+                int off0 = sub_lane;
+                int off1 = (sub_lane + 1) & 3;
+                int off2 = (sub_lane + 2) & 3;
+                int off3 = (sub_lane + 3) & 3;
+
+                float k_val0 = (off0 == 0) ? k0 : ((off0 == 1) ? k1 : ((off0 == 2) ? k2 : k3)); float v_val0 = (off0 == 0) ? v0 : ((off0 == 1) ? v1 : ((off0 == 2) ? v2 : v3));
+                float k_val1 = (off1 == 0) ? k0 : ((off1 == 1) ? k1 : ((off1 == 2) ? k2 : k3)); float v_val1 = (off1 == 0) ? v0 : ((off1 == 1) ? v1 : ((off1 == 2) ? v2 : v3));
+                float k_val2 = (off2 == 0) ? k0 : ((off2 == 1) ? k1 : ((off2 == 2) ? k2 : k3)); float v_val2 = (off2 == 0) ? v0 : ((off2 == 1) ? v1 : ((off2 == 2) ? v2 : v3));
+                float k_val3 = (off3 == 0) ? k0 : ((off3 == 1) ? k1 : ((off3 == 2) ? k2 : k3)); float v_val3 = (off3 == 0) ? v0 : ((off3 == 1) ? v1 : ((off3 == 2) ? v2 : v3));
+                Kj[k_smem + off0] = k_val0;
+                Kj[k_smem + off1] = k_val1;
+                Kj[k_smem + off2] = k_val2;
+                Kj[k_smem + off3] = k_val3;
+                Vj[v_smem + off0] = v_val0;
+                Vj[v_smem + off1] = v_val1;
+                Vj[v_smem + off2] = v_val2;
+                Vj[v_smem + off3] = v_val3;
             }
             __syncthreads();
 
@@ -305,7 +319,7 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     auto l = torch::zeros({B, nh, N}, stats_options);
     auto m = torch::full({B, nh, N}, -INFINITY, stats_options);
 
-    // 计算每个 block 需要的 shared memory 大小；Q/K/V 使用按 sub_lane 分段的 padding 布局。
+    // Calculate SRAM size needed per block (Q/K/V use per-sub-lane padding)
     const int THREADS_PER_ROW = 4;
     const int N_SUB_D = d / THREADS_PER_ROW;
     const int qkv_row_stride = THREADS_PER_ROW * (N_SUB_D + 1);
