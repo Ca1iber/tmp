@@ -4,7 +4,10 @@ os.environ['TORCH_CUDA_ARCH_LIST'] = '8.6'  # suppress warning, target RTX 3060 
 import warnings
 warnings.filterwarnings('ignore', category=FutureWarning)
 
+from contextlib import nullcontext
 import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.cpp_extension import load
 
 # Load the CUDA kernel as a python module
@@ -32,43 +35,70 @@ if os.environ.get('MEASURE_KERNEL_TIME') == '1':
     os.environ.setdefault('MEASURE_KERNEL_SKIP', str(NUM_WARMUP))
     os.environ.setdefault('MEASURE_KERNEL_ITERS', str(NUM_RUNS))
 
-# Warmup
-print(f"Warming up ({NUM_WARMUP} runs)...")
-for _ in range(NUM_WARMUP):
-    minimal_attn.forward(q, k, v)
-torch.cuda.synchronize()
-
-# Benchmark (no profiler)
-print(f"Running {NUM_RUNS} iterations...")
 start = torch.cuda.Event(enable_timing=True)
 end = torch.cuda.Event(enable_timing=True)
-total_time_us = 0.0
 
-for _ in range(NUM_RUNS):
-    start.record()
-    minimal_attn.forward(q, k, v)
-    end.record()
+
+def benchmark(label, fn):
+    print(f"Warming up {label} ({NUM_WARMUP} runs)...")
+    for _ in range(NUM_WARMUP):
+        fn()
     torch.cuda.synchronize()
-    total_time_us += start.elapsed_time(end) * 1000  # ms -> us
 
-avg_time_us = total_time_us / NUM_RUNS
-print(f"Average time: {avg_time_us:.2f} us ({avg_time_us / 1000:.3f} ms)")
+    print(f"Running {label} ({NUM_RUNS} iterations)...")
+    total_time_us = 0.0
+    for _ in range(NUM_RUNS):
+        start.record()
+        fn()
+        end.record()
+        torch.cuda.synchronize()
+        total_time_us += start.elapsed_time(end) * 1000  # ms -> us
 
-import torch.nn.functional as F
-torch.cuda.synchronize()
-for _ in range(NUM_WARMUP):
-    F.scaled_dot_product_attention(q, k, v)
-torch.cuda.synchronize()
+    avg_time_us = total_time_us / NUM_RUNS
+    print(f"{label}: {avg_time_us:.2f} us ({avg_time_us / 1000:.3f} ms)")
+    return avg_time_us
 
-total_sdpa_us = 0.0
-for _ in range(NUM_RUNS):
-    start.record()
-    F.scaled_dot_product_attention(q, k, v)
-    end.record()
+
+def sdpa_backend_context(backend):
+    if backend is None:
+        return nullcontext()
+    try:
+        return sdpa_kernel(backends=[backend])
+    except TypeError:
+        return sdpa_kernel(backend)
+
+
+def benchmark_sdpa(label, backend=None):
+    def run_sdpa():
+        with sdpa_backend_context(backend):
+            return F.scaled_dot_product_attention(q, k, v)
+
+    try:
+        avg_us = benchmark(label, run_sdpa)
+    except Exception as exc:
+        print(f"{label}: unavailable ({exc})")
+        return None
     torch.cuda.synchronize()
-    total_sdpa_us += start.elapsed_time(end) * 1000
+    return avg_us
 
-sdpa_avg = total_sdpa_us / NUM_RUNS
-print(f"PyTorch SDPA:     {sdpa_avg:.2f} us ({sdpa_avg / 1000:.3f} ms)")
-print(f"Speedup vs SDPA:  {sdpa_avg / avg_time_us:.2f}x")
 
+minimal_avg = benchmark("Minimal attention", lambda: minimal_attn.forward(q, k, v))
+
+sdpa_default = benchmark_sdpa("PyTorch SDPA default")
+sdpa_results = [("default", sdpa_default)]
+
+for backend_name in [
+    "FLASH_ATTENTION",
+    "EFFICIENT_ATTENTION",
+    "CUDNN_ATTENTION",
+    "MATH",
+]:
+    backend = getattr(SDPBackend, backend_name, None)
+    if backend is None:
+        continue
+    avg_us = benchmark_sdpa(f"PyTorch SDPA {backend_name}", backend)
+    sdpa_results.append((backend_name, avg_us))
+
+for label, avg_us in sdpa_results:
+    if avg_us is not None:
+        print(f"Speedup vs PyTorch SDPA {label}: {avg_us / minimal_avg:.2f}x")
