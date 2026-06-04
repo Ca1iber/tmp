@@ -1,8 +1,10 @@
 #include <torch/types.h>
+#include <cuda_fp16.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <nvToolsExt.h>
 #include <cstdlib>
+#include <cmath>
 
 static int get_env_int(const char* name, int default_value) {
     const char* value = std::getenv(name);
@@ -14,9 +16,9 @@ static int get_env_int(const char* name, int default_value) {
 }
 
 __global__
-void forward_kernel_v2(const float* Q, const float* K, const float* V, const int N, const int d,
+void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N, const int d,
                     const int Tc, const int Tr, const int Bc, const int Br, const float softmax_scale,
-                    float* l, float *m, float* O) {
+                    float* l, float *m, half* O) {
     int tx = threadIdx.x;
     int bx = blockIdx.x; int by = blockIdx.y;  // batch and head index
 
@@ -65,16 +67,29 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
 
         /*
          * 加载 Qi 到 SRAM：
-         * 128 线程覆盖 Br=32 行，每行 4 线程，每人用 float4 搬 4 次 (共 16 个 float)
+         * 128 线程覆盖 Br=32 行，每行 4 线程；HBM half 标量读入，转为 float 写 shared
          */
         const int Qi_tile_offset = qkv_offset + (tile_size * i);
-        for (int x = 0; x < N_SUB_D; x += 4) {
-            const int col = x * THREADS_PER_ROW + sub_lane * 4;
-            float4 q_val = reinterpret_cast<const float4*>(Q)[(Qi_tile_offset + row * d + col) / 4];
-            Qi[row * Q_stride + col + 0] = q_val.x;
-            Qi[row * Q_stride + col + 1] = q_val.y;
-            Qi[row * Q_stride + col + 2] = q_val.z;
-            Qi[row * Q_stride + col + 3] = q_val.w;
+        for (int x = 0; x < N_SUB_D; x += 4) { // x = 0, 4, 8, 12
+            const int col = x * THREADS_PER_ROW + sub_lane * 4; // 这里每个x迭代，每个线程就从自己负责的16个half里拿连续的四个转换类型然后放进SRAM 
+            // x * THREADS_PER_ROW 是控制拿第几组“4 个 float”，sub_lane * 4 控制的是
+            // 我在纸上画了一下，x = 0 时 sub_lane 0 搬运了Q[0-3]，sub_lane 1 搬运了Q[4-7], sub_lane 2 搬运了Q[8-11]，sub_lane 3 搬运了Q[12-15]而这四个 sublane 对应的就是
+            // tx0-3，所以x等于0就是四个线程搬完了属于tx = 0 处理的那16个元素
+            const int q_idx = Qi_tile_offset + row * d + col;
+            Qi[row * Q_stride + col + 0] = __half2float(Q[q_idx + 0]); // tx0 -> Q[0], tx1 -> Q[4], tx2 -> Q[8], tx3 -> Q[12]
+                                                                 // 分别对应 byte 0-1,          8-9,        16-17,       24-25
+                                                                 // 所以 Nsight 的 8.0 of 32 bytes 正好对应这个模式。
+                                                                //  从硬件上看这是四次稀疏访问，并不是一次连续访问
+            Qi[row * Q_stride + col + 1] = __half2float(Q[q_idx + 1]);
+            Qi[row * Q_stride + col + 2] = __half2float(Q[q_idx + 2]);
+            Qi[row * Q_stride + col + 3] = __half2float(Q[q_idx + 3]);
+            /**
+             *   instruction 1: Q[0], Q[4], Q[8], Q[12]
+                 instruction 2: Q[1], Q[5], Q[9], Q[13]
+                 instruction 3: Q[2], Q[6], Q[10], Q[14]
+                 instruction 4: Q[3], Q[7], Q[11], Q[15]
+                 要解决 global load 的问题，从 Q 读数据这一部分，也就是右边这一部分
+             */
         }
         __syncthreads();
 
@@ -90,21 +105,20 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
 
             /*
              * 加载 Kj, Vj 到 SRAM：
-             * 128 线程覆盖 Bc=32 行，每行 4 线程
+             * 128 线程覆盖 Bc=32 行，每行 4 线程；HBM half 标量读入，转为 float 写 shared
              */
             const int KV_tile_offset = qkv_offset + (tile_size * j);
             for (int x = 0; x < N_SUB_D; x += 4) {
                 const int col = x * THREADS_PER_ROW + sub_lane * 4;
-                float4 k_val = reinterpret_cast<const float4*>(K)[(KV_tile_offset + row * d + col) / 4];
-                float4 v_val = reinterpret_cast<const float4*>(V)[(KV_tile_offset + row * d + col) / 4];
-                Kj[row * K_stride + col + 0] = k_val.x;
-                Kj[row * K_stride + col + 1] = k_val.y;
-                Kj[row * K_stride + col + 2] = k_val.z;
-                Kj[row * K_stride + col + 3] = k_val.w;
-                Vj[row * V_stride + col + 0] = v_val.x;
-                Vj[row * V_stride + col + 1] = v_val.y;
-                Vj[row * V_stride + col + 2] = v_val.z;
-                Vj[row * V_stride + col + 3] = v_val.w;
+                const int kv_idx = KV_tile_offset + row * d + col;
+                Kj[row * K_stride + col + 0] = __half2float(K[kv_idx + 0]);
+                Kj[row * K_stride + col + 1] = __half2float(K[kv_idx + 1]);
+                Kj[row * K_stride + col + 2] = __half2float(K[kv_idx + 2]);
+                Kj[row * K_stride + col + 3] = __half2float(K[kv_idx + 3]);
+                Vj[row * V_stride + col + 0] = __half2float(V[kv_idx + 0]);
+                Vj[row * V_stride + col + 1] = __half2float(V[kv_idx + 1]);
+                Vj[row * V_stride + col + 2] = __half2float(V[kv_idx + 2]);
+                Vj[row * V_stride + col + 3] = __half2float(V[kv_idx + 3]);
             }
             __syncthreads();
 
@@ -194,17 +208,16 @@ void forward_kernel_v2(const float* Q, const float* K, const float* V, const int
         }
 
         /*
-         * 最终归一化：O_reg / row_l，float4 写回 HBM
+         * 最终归一化：O_reg / row_l，cast 为 half 写回 HBM
          * 每线程只写自己 d 段对应的 O 列
          */
         const int O_tile_offset = qkv_offset + (tile_size * i);
         for (int x = 0; x < N_SUB_D; x += 4) {
-            reinterpret_cast<float4*>(O)[(O_tile_offset + row * d + sub_lane * N_SUB_D + x) / 4] = make_float4(
-                O_reg[x + 0] / row_l,
-                O_reg[x + 1] / row_l,
-                O_reg[x + 2] / row_l,
-                O_reg[x + 3] / row_l
-            );
+            const int o_idx = O_tile_offset + row * d + sub_lane * N_SUB_D + x;
+            O[o_idx + 0] = __float2half(O_reg[x + 0] / row_l);
+            O[o_idx + 1] = __float2half(O_reg[x + 1] / row_l);
+            O[o_idx + 2] = __float2half(O_reg[x + 2] / row_l);
+            O[o_idx + 3] = __float2half(O_reg[x + 3] / row_l);
         }
         // 统计值 (l, m) 只由 sub_lane==0 写入
         if (sub_lane == 0) {
@@ -220,18 +233,28 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     // TODO: determine Bc, Br dynamically
     const int Bc = 32; const int Br = 32;
 
+    TORCH_CHECK(Q.is_cuda() && K.is_cuda() && V.is_cuda(), "Q, K, V must be CUDA tensors");
+    TORCH_CHECK(Q.is_contiguous() && K.is_contiguous() && V.is_contiguous(), "Q, K, V must be contiguous");
+    TORCH_CHECK(Q.scalar_type() == torch::kFloat16
+             && K.scalar_type() == torch::kFloat16
+             && V.scalar_type() == torch::kFloat16, "Q, K, V must be torch.float16");
+    TORCH_CHECK(Q.dim() == 4 && K.dim() == 4 && V.dim() == 4, "Q, K, V must have shape [B, nh, N, d]");
+    TORCH_CHECK(Q.sizes() == K.sizes() && Q.sizes() == V.sizes(), "Q, K, V must have the same shape");
+
     const int B = Q.size(0); const int nh = Q.size(1);
     const int N = Q.size(2); const int d = Q.size(3);
+    TORCH_CHECK(N % Br == 0 && N % Bc == 0, "N must be divisible by 32 in this kernel");
+    TORCH_CHECK(d > 0 && d <= 64 && d % 16 == 0, "d must be one of the current FP16 path supported multiples: 16, 32, 48, or 64");
 
-    const int Tc = ceil((float) N / Bc); const int Tr = ceil((float) N / Br);
-    const float softmax_scale = 1.0 / sqrt(d);
+    const int Tc = static_cast<int>(std::ceil(static_cast<float>(N) / Bc));
+    const int Tr = static_cast<int>(std::ceil(static_cast<float>(N) / Br));
+    const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(d));
 
     // Initialize O, l, m to HBM
     auto O = torch::zeros_like(Q);
-    auto l = torch::zeros({B, nh, N});
-    auto m = torch::full({B, nh, N}, -INFINITY);
-    torch::Device device(torch::kCUDA);
-    l = l.to(device); m = m.to(device);
+    auto stats_options = Q.options().dtype(torch::kFloat32);
+    auto l = torch::zeros({B, nh, N}, stats_options);
+    auto m = torch::full({B, nh, N}, -INFINITY, stats_options);
 
     // Calculate SRAM size needed per block (padded strides to avoid bank conflict)
     const int sram_size = (3 * Bc * (d + 1) + Bc * (Bc + 1)) * sizeof(float);
@@ -286,9 +309,12 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
 
     nvtxRangePushA("minimal_attn_forward");
     forward_kernel_v2<<<grid_dim, block_dim, sram_size>>>(
-        Q.data_ptr<float>(), K.data_ptr<float>(), V.data_ptr<float>(),
+        reinterpret_cast<const half*>(Q.data_ptr<at::Half>()),
+        reinterpret_cast<const half*>(K.data_ptr<at::Half>()),
+        reinterpret_cast<const half*>(V.data_ptr<at::Half>()),
         N, d, Tc, Tr, Bc, Br, softmax_scale,
-        l.data_ptr<float>(), m.data_ptr<float>(), O.data_ptr<float>()
+        l.data_ptr<float>(), m.data_ptr<float>(),
+        reinterpret_cast<half*>(O.data_ptr<at::Half>())
     );
     nvtxRangePop();
 

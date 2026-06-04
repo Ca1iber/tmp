@@ -24,9 +24,10 @@ n_head = 12
 seq_len = 64
 head_embd = 64
 
-q = torch.randn(batch_size, n_head, seq_len, head_embd).cuda()
-k = torch.randn(batch_size, n_head, seq_len, head_embd).cuda()
-v = torch.randn(batch_size, n_head, seq_len, head_embd).cuda()
+q = torch.randn(batch_size, n_head, seq_len, head_embd, device="cuda", dtype=torch.float16)
+k = torch.randn(batch_size, n_head, seq_len, head_embd, device="cuda", dtype=torch.float16)
+v = torch.randn(batch_size, n_head, seq_len, head_embd, device="cuda", dtype=torch.float16)
+print(f"dtype: {q.dtype}")
 
 NUM_WARMUP = 5
 NUM_RUNS = 75
