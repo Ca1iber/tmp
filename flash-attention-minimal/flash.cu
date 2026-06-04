@@ -62,15 +62,18 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
     const int row = tx / THREADS_PER_ROW;      // 当前线程负责的 Q/V/K 行
     const int sub_lane = tx % THREADS_PER_ROW; // 当前线程在 d 维段的编号 (0~3)
 
-    // Define SRAM for Q,K,V,S with padded strides to avoid bank conflicts
+    // 定义 Q/K/V/S 的 shared memory 布局；Q/K/V 按 sub_lane 分段并加 padding，用来打散计算阶段的 shared load bank conflict。
     extern __shared__ float sram[];
-    const int Q_stride = d + 1;
-    const int K_stride = d + 1;
-    const int V_stride = d + 1;
+    const int Q_sub_stride = N_SUB_D + 1;
+    const int K_sub_stride = N_SUB_D + 1;
+    const int V_sub_stride = N_SUB_D + 1;
+    const int Q_row_stride = THREADS_PER_ROW * Q_sub_stride;
+    const int K_row_stride = THREADS_PER_ROW * K_sub_stride;
+    const int V_row_stride = THREADS_PER_ROW * V_sub_stride;
     const int S_stride = Bc + 1;
-    const int Qi_sram = Br * Q_stride;
-    const int Kj_sram = Bc * K_stride;
-    const int Vj_sram = Bc * V_stride;
+    const int Qi_sram = Br * Q_row_stride;
+    const int Kj_sram = Bc * K_row_stride;
+    const int Vj_sram = Bc * V_row_stride;
     const int S_sram  = Br * S_stride;
     const int tile_size = Bc * d;  // HBM stride, no padding
     float* Qi = sram;
@@ -99,10 +102,13 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
             const int q_idx = Qi_tile_offset + row * d + col;
             float q0, q1, q2, q3;
             load_half4_as_float4(Q + q_idx, q0, q1, q2, q3); // => 四条 load 指令合成一条，解决 global load access pattern
-            Qi[row * Q_stride + col + 0] = q0;
-            Qi[row * Q_stride + col + 1] = q1;
-            Qi[row * Q_stride + col + 2] = q2;
-            Qi[row * Q_stride + col + 3] = q3;
+            const int q_seg = col / N_SUB_D;
+            const int q_seg_col = col - q_seg * N_SUB_D;
+            const int q_smem = row * Q_row_stride + q_seg * Q_sub_stride + q_seg_col;
+            Qi[q_smem + 0] = q0;
+            Qi[q_smem + 1] = q1;
+            Qi[q_smem + 2] = q2;
+            Qi[q_smem + 3] = q3;
             /**
              * v8 baseline scalar-load pattern was:
              *   instruction 1: Q[0], Q[4], Q[8], Q[12]
@@ -129,21 +135,39 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
              * 128 线程覆盖 Bc=32 行，每行 4 线程；HBM half 标量读入，转为 float 写 shared
              */
             const int KV_tile_offset = qkv_offset + (tile_size * j);
-            for (int x = 0; x < N_SUB_D; x += 4) {
+            for (int x = 0; x < N_SUB_D; x += 4) {      // x = 0, 4, 8, 12
                 const int col = x * THREADS_PER_ROW + sub_lane * 4;
                 const int kv_idx = KV_tile_offset + row * d + col;
                 float k0, k1, k2, k3;
                 float v0, v1, v2, v3;
                 load_half4_as_float4(K + kv_idx, k0, k1, k2, k3);
                 load_half4_as_float4(V + kv_idx, v0, v1, v2, v3);
-                Kj[row * K_stride + col + 0] = k0;
-                Kj[row * K_stride + col + 1] = k1;
-                Kj[row * K_stride + col + 2] = k2;
-                Kj[row * K_stride + col + 3] = k3;
-                Vj[row * V_stride + col + 0] = v0;
-                Vj[row * V_stride + col + 1] = v1;
-                Vj[row * V_stride + col + 2] = v2;
-                Vj[row * V_stride + col + 3] = v3;
+                const int kv_seg = col / N_SUB_D;
+                // const int kv_seg_col = col - kv_seg * N_SUB_D;
+                const int kv_seg_col = col % N_SUB_D;
+                const int k_smem = row * K_row_stride + kv_seg * K_sub_stride + kv_seg_col;
+                const int v_smem = row * V_row_stride + kv_seg * V_sub_stride + kv_seg_col;
+                /**
+                 * x = 0 时，K/V shared store 在一个 warp 内的 bank 分布如下：
+                 * tx0-3 这一行内部不冲突，但跨 row 会重复命中同一批 bank。
+                 *
+                 *   row0:  0,  4,  8, 12
+                     row1:  4,  8, 12, 16
+                     row2:  8, 12, 16, 20
+                     row3: 12, 16, 20, 24
+                     row4: 16, 20, 24, 28
+                     row5: 20, 24, 28,  0
+                     row6: 24, 28,  0,  4
+                     row7: 28,  0,  4,  8
+                 */
+                Kj[k_smem + 0] = k0;
+                Kj[k_smem + 1] = k1;
+                Kj[k_smem + 2] = k2;
+                Kj[k_smem + 3] = k3;
+                Vj[v_smem + 0] = v0;
+                Vj[v_smem + 1] = v1;
+                Vj[v_smem + 2] = v2;
+                Vj[v_smem + 3] = v3;
             }
             __syncthreads();
 
@@ -156,8 +180,8 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
             for (int y = 0; y < Bc; y++) {
                 float local_sum = 0;
                 for (int x = 0; x < N_SUB_D; x++) {
-                    local_sum += Qi[row * Q_stride + sub_lane * N_SUB_D + x]
-                               * Kj[y   * K_stride + sub_lane * N_SUB_D + x];
+                    local_sum += Qi[row * Q_row_stride + sub_lane * Q_sub_stride + x]
+                               * Kj[y   * K_row_stride + sub_lane * K_sub_stride + x];
                 }
                 // warp shuffle 归约: 4 线程的部分和 → 完整点积
                 float sum = local_sum;
@@ -221,7 +245,7 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
                 float pv = 0;
                 for (int y = 0; y < Bc; y++) {
                     pv += S[row * S_stride + y]           // P[y], sub_lane==0 写完后所有线程读
-                        * Vj[y * V_stride + sub_lane * N_SUB_D + x];
+                        * Vj[y * V_row_stride + sub_lane * V_sub_stride + x];
                 }
                 O_reg[x] += pv;
             }
@@ -281,8 +305,11 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     auto l = torch::zeros({B, nh, N}, stats_options);
     auto m = torch::full({B, nh, N}, -INFINITY, stats_options);
 
-    // Calculate SRAM size needed per block (padded strides to avoid bank conflict)
-    const int sram_size = (3 * Bc * (d + 1) + Bc * (Bc + 1)) * sizeof(float);
+    // 计算每个 block 需要的 shared memory 大小；Q/K/V 使用按 sub_lane 分段的 padding 布局。
+    const int THREADS_PER_ROW = 4;
+    const int N_SUB_D = d / THREADS_PER_ROW;
+    const int qkv_row_stride = THREADS_PER_ROW * (N_SUB_D + 1);
+    const int sram_size = (Br * qkv_row_stride + 2 * Bc * qkv_row_stride + Br * (Bc + 1)) * sizeof(float);
     int max_sram_size;
     cudaDeviceGetAttribute(&max_sram_size, cudaDevAttrMaxSharedMemoryPerBlock, 0);
     static bool printed_sram_info = false;
@@ -291,7 +318,6 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
         printed_sram_info = true;
     }
 
-    const int THREADS_PER_ROW = 4;  // 每行 Q 由 4 线程分 d 维度协作
     dim3 grid_dim(B, nh);          // (batch, head)
     dim3 block_dim(Br * THREADS_PER_ROW);  // 128 threads per block (4 warps)
 
