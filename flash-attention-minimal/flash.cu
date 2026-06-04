@@ -15,6 +15,27 @@ static int get_env_int(const char* name, int default_value) {
     return parsed >= 0 ? parsed : default_value;
 }
 
+union Half2Bits {
+    unsigned int u;
+    half2 h;
+};
+
+__device__ __forceinline__
+void load_half4_as_float4(const half* ptr, float& f0, float& f1, float& f2, float& f3) {
+    uint2 bits = *reinterpret_cast<const uint2*>(ptr);
+    Half2Bits lo;
+    Half2Bits hi;
+    lo.u = bits.x;
+    hi.u = bits.y;
+
+    float2 v01 = __half22float2(lo.h);
+    float2 v23 = __half22float2(hi.h);
+    f0 = v01.x;
+    f1 = v01.y;
+    f2 = v23.x;
+    f3 = v23.y;
+}
+
 __global__
 void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N, const int d,
                     const int Tc, const int Tr, const int Bc, const int Br, const float softmax_scale,
@@ -76,19 +97,19 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
             // 我在纸上画了一下，x = 0 时 sub_lane 0 搬运了Q[0-3]，sub_lane 1 搬运了Q[4-7], sub_lane 2 搬运了Q[8-11]，sub_lane 3 搬运了Q[12-15]而这四个 sublane 对应的就是
             // tx0-3，所以x等于0就是四个线程搬完了属于tx = 0 处理的那16个元素
             const int q_idx = Qi_tile_offset + row * d + col;
-            Qi[row * Q_stride + col + 0] = __half2float(Q[q_idx + 0]); // tx0 -> Q[0], tx1 -> Q[4], tx2 -> Q[8], tx3 -> Q[12]
-                                                                 // 分别对应 byte 0-1,          8-9,        16-17,       24-25
-                                                                 // 所以 Nsight 的 8.0 of 32 bytes 正好对应这个模式。
-                                                                //  从硬件上看这是四次稀疏访问，并不是一次连续访问
-            Qi[row * Q_stride + col + 1] = __half2float(Q[q_idx + 1]);
-            Qi[row * Q_stride + col + 2] = __half2float(Q[q_idx + 2]);
-            Qi[row * Q_stride + col + 3] = __half2float(Q[q_idx + 3]);
+            float q0, q1, q2, q3;
+            load_half4_as_float4(Q + q_idx, q0, q1, q2, q3); // => 四条 load 指令合成一条，解决 global load access pattern
+            Qi[row * Q_stride + col + 0] = q0;
+            Qi[row * Q_stride + col + 1] = q1;
+            Qi[row * Q_stride + col + 2] = q2;
+            Qi[row * Q_stride + col + 3] = q3;
             /**
+             * v8 baseline scalar-load pattern was:
              *   instruction 1: Q[0], Q[4], Q[8], Q[12]
-                 instruction 2: Q[1], Q[5], Q[9], Q[13]
-                 instruction 3: Q[2], Q[6], Q[10], Q[14]
-                 instruction 4: Q[3], Q[7], Q[11], Q[15]
-                 要解决 global load 的问题，从 Q 读数据这一部分，也就是右边这一部分
+             *   instruction 2: Q[1], Q[5], Q[9], Q[13]
+             *   instruction 3: Q[2], Q[6], Q[10], Q[14]
+             *   instruction 4: Q[3], Q[7], Q[11], Q[15]
+             * This packed-load experiment replaces those four global loads with one 64-bit load.
              */
         }
         __syncthreads();
@@ -111,14 +132,18 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
             for (int x = 0; x < N_SUB_D; x += 4) {
                 const int col = x * THREADS_PER_ROW + sub_lane * 4;
                 const int kv_idx = KV_tile_offset + row * d + col;
-                Kj[row * K_stride + col + 0] = __half2float(K[kv_idx + 0]);
-                Kj[row * K_stride + col + 1] = __half2float(K[kv_idx + 1]);
-                Kj[row * K_stride + col + 2] = __half2float(K[kv_idx + 2]);
-                Kj[row * K_stride + col + 3] = __half2float(K[kv_idx + 3]);
-                Vj[row * V_stride + col + 0] = __half2float(V[kv_idx + 0]);
-                Vj[row * V_stride + col + 1] = __half2float(V[kv_idx + 1]);
-                Vj[row * V_stride + col + 2] = __half2float(V[kv_idx + 2]);
-                Vj[row * V_stride + col + 3] = __half2float(V[kv_idx + 3]);
+                float k0, k1, k2, k3;
+                float v0, v1, v2, v3;
+                load_half4_as_float4(K + kv_idx, k0, k1, k2, k3);
+                load_half4_as_float4(V + kv_idx, v0, v1, v2, v3);
+                Kj[row * K_stride + col + 0] = k0;
+                Kj[row * K_stride + col + 1] = k1;
+                Kj[row * K_stride + col + 2] = k2;
+                Kj[row * K_stride + col + 3] = k3;
+                Vj[row * V_stride + col + 0] = v0;
+                Vj[row * V_stride + col + 1] = v1;
+                Vj[row * V_stride + col + 2] = v2;
+                Vj[row * V_stride + col + 3] = v3;
             }
             __syncthreads();
 
