@@ -255,7 +255,7 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
              * Accumulate P_tilde * V into O:
              * 每线程只负责自己 d 段 (N_SUB_D 列) 的加权累加
              */
-            for (int x = 0; x < N_SUB_D; x++) {
+            for (int x = 0; x < N_SUB_D; x++) {  // 当前 thread 依次计算自己负责的 16 个输出列
                 float pv = 0;
                 for (int y = 0; y < Bc; y++) {
                     pv += S[row * S_stride + y]           // P[y], sub_lane==0 写完后所有线程读
@@ -275,9 +275,9 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
          * 每线程只写自己 d 段对应的 O 列
          */
         const int O_tile_offset = qkv_offset + (tile_size * i);
-        for (int x = 0; x < N_SUB_D; x += 4) {
+        for (int x = 0; x < N_SUB_D; x += 4) {  // 每次循环打包 4 个连续的 O_reg 元素。
             const int o_idx = O_tile_offset + row * d + sub_lane * N_SUB_D + x;
-            const half o0 = __float2half(O_reg[x + 0] / row_l);
+            const half o0 = __float2half(O_reg[x + 0] / row_l);     //当前 thread 负责的输出段里，连续 4 个列的结果。
             const half o1 = __float2half(O_reg[x + 1] / row_l);
             const half o2 = __float2half(O_reg[x + 2] / row_l);
             const half o3 = __float2half(O_reg[x + 3] / row_l);
