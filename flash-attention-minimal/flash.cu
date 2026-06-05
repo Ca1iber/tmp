@@ -36,6 +36,14 @@ void load_half4_as_float4(const half* ptr, float& f0, float& f1, float& f2, floa
     f3 = v23.y;
 }
 
+__device__ __forceinline__
+unsigned long long pack_half4(half h0, half h1, half h2, half h3) {
+    return (static_cast<unsigned long long>(__half_as_ushort(h0))      ) |
+           (static_cast<unsigned long long>(__half_as_ushort(h1)) << 16) |
+           (static_cast<unsigned long long>(__half_as_ushort(h2)) << 32) |
+           (static_cast<unsigned long long>(__half_as_ushort(h3)) << 48);
+}
+
 __global__
 void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N, const int d,
                     const int Tc, const int Tr, const int Bc, const int Br, const float softmax_scale,
@@ -275,18 +283,78 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
          * 每线程只写自己 d 段对应的 O 列
          */
         const int O_tile_offset = qkv_offset + (tile_size * i);
-        for (int x = 0; x < N_SUB_D; x += 4) {  // 每次循环打包 4 个连续的 O_reg 元素。
-            const int o_idx = O_tile_offset + row * d + sub_lane * N_SUB_D + x;
-            const half o0 = __float2half(O_reg[x + 0] / row_l);     //当前 thread 负责的输出段里，连续 4 个列的结果。
-            const half o1 = __float2half(O_reg[x + 1] / row_l);
-            const half o2 = __float2half(O_reg[x + 2] / row_l);
-            const half o3 = __float2half(O_reg[x + 3] / row_l);
-            const unsigned long long packed =
-                (static_cast<unsigned long long>(__half_as_ushort(o0))      ) |
-                (static_cast<unsigned long long>(__half_as_ushort(o1)) << 16) |
-                (static_cast<unsigned long long>(__half_as_ushort(o2)) << 32) |
-                (static_cast<unsigned long long>(__half_as_ushort(o3)) << 48);
-            *reinterpret_cast<unsigned long long*>(O + o_idx) = packed;
+        if (N_SUB_D == 16) {
+            /*
+             * d=64 writeback transpose:
+             * 每个 sub_lane 原本持有 4 个 packed chunk：
+             *   packed0/1/2/3 = O_reg[0:4] / O_reg[4:8] / O_reg[8:12] / O_reg[12:16]
+             *
+             * 原始 chunk 布局是 [sub_lane][sub_sub_lane]，写 HBM 时会变成
+             * sub_lane 0/1/2/3 分别写 col 0/16/32/48，仍然只使用每个 32B sector 的 8B。
+             *
+             * 这里做 4x4 transpose：
+             *   new_sub_lane     = old_sub_sub_lane
+             *   new_sub_sub_lane = old_sub_lane
+             * 等价于 sub_sub_lane_resort = 4 * old_sub_sub_lane + old_sub_lane。
+             * transpose 后，同一轮 4 个 sub_lane 写 col 0~15、16~31、32~47、48~63，
+             * 每轮 4 * 8B = 32B，刚好填满一个 global store sector。
+             */
+            const unsigned int row_mask = 0xffffffffu;
+            unsigned long long packed0 = pack_half4(
+                __float2half(O_reg[0] / row_l), __float2half(O_reg[1] / row_l),
+                __float2half(O_reg[2] / row_l), __float2half(O_reg[3] / row_l));
+            unsigned long long packed1 = pack_half4(
+                __float2half(O_reg[4] / row_l), __float2half(O_reg[5] / row_l),
+                __float2half(O_reg[6] / row_l), __float2half(O_reg[7] / row_l));
+            unsigned long long packed2 = pack_half4(
+                __float2half(O_reg[8] / row_l), __float2half(O_reg[9] / row_l),
+                __float2half(O_reg[10] / row_l), __float2half(O_reg[11] / row_l));
+            unsigned long long packed3 = pack_half4(
+                __float2half(O_reg[12] / row_l), __float2half(O_reg[13] / row_l),
+                __float2half(O_reg[14] / row_l), __float2half(O_reg[15] / row_l));
+
+            // Stage 1: exchange bit0 inside each 4-lane row group: 0<->1, 2<->3.
+            const unsigned long long exchange01 = __shfl_xor_sync(
+                row_mask, (sub_lane & 1) == 0 ? packed1 : packed0, 1, THREADS_PER_ROW);
+            const unsigned long long exchange23 = __shfl_xor_sync(
+                row_mask, (sub_lane & 1) == 0 ? packed3 : packed2, 1, THREADS_PER_ROW);
+            if ((sub_lane & 1) == 0) {
+                packed1 = exchange01;
+                packed3 = exchange23;
+            } else {
+                packed0 = exchange01;
+                packed2 = exchange23;
+            }
+
+            // Stage 2: exchange bit1 inside each 4-lane row group: 0<->2, 1<->3.
+            const unsigned long long exchange02 = __shfl_xor_sync(
+                row_mask, (sub_lane & 2) == 0 ? packed2 : packed0, 2, THREADS_PER_ROW);
+            const unsigned long long exchange13 = __shfl_xor_sync(
+                row_mask, (sub_lane & 2) == 0 ? packed3 : packed1, 2, THREADS_PER_ROW);
+            if ((sub_lane & 2) == 0) {
+                packed2 = exchange02;
+                packed3 = exchange13;
+            } else {
+                packed0 = exchange02;
+                packed1 = exchange13;
+            }
+
+            // After transpose, packed0/1/2/3 are coalesced chunks for col 0~15/16~31/32~47/48~63.
+            *reinterpret_cast<unsigned long long*>(O + O_tile_offset + row * d + sub_lane * 4) = packed0;
+            *reinterpret_cast<unsigned long long*>(O + O_tile_offset + row * d + N_SUB_D + sub_lane * 4) = packed1;
+            *reinterpret_cast<unsigned long long*>(O + O_tile_offset + row * d + 2 * N_SUB_D + sub_lane * 4) = packed2;
+            *reinterpret_cast<unsigned long long*>(O + O_tile_offset + row * d + 3 * N_SUB_D + sub_lane * 4) = packed3;
+        } else {
+            // Non-d64 fallback keeps v13 packed store; d32 is a 4x2 layout, not the 4x4 case above.
+            for (int x = 0; x < N_SUB_D; x += 4) {  // 每次循环打包 4 个连续的 O_reg 元素。
+                const int o_idx = O_tile_offset + row * d + sub_lane * N_SUB_D + x;
+                const half o0 = __float2half(O_reg[x + 0] / row_l);     //当前 thread 负责的输出段里，连续 4 个列的结果。
+                const half o1 = __float2half(O_reg[x + 1] / row_l);
+                const half o2 = __float2half(O_reg[x + 2] / row_l);
+                const half o3 = __float2half(O_reg[x + 3] / row_l);
+                const unsigned long long packed = pack_half4(o0, o1, o2, o3);
+                *reinterpret_cast<unsigned long long*>(O + o_idx) = packed;
+            }
         }
         // 统计值 (l, m) 只由 sub_lane==0 写入
         if (sub_lane == 0) {
