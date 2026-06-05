@@ -277,10 +277,16 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
         const int O_tile_offset = qkv_offset + (tile_size * i);
         for (int x = 0; x < N_SUB_D; x += 4) {
             const int o_idx = O_tile_offset + row * d + sub_lane * N_SUB_D + x;
-            O[o_idx + 0] = __float2half(O_reg[x + 0] / row_l);
-            O[o_idx + 1] = __float2half(O_reg[x + 1] / row_l);
-            O[o_idx + 2] = __float2half(O_reg[x + 2] / row_l);
-            O[o_idx + 3] = __float2half(O_reg[x + 3] / row_l);
+            const half o0 = __float2half(O_reg[x + 0] / row_l);
+            const half o1 = __float2half(O_reg[x + 1] / row_l);
+            const half o2 = __float2half(O_reg[x + 2] / row_l);
+            const half o3 = __float2half(O_reg[x + 3] / row_l);
+            const unsigned long long packed =
+                (static_cast<unsigned long long>(__half_as_ushort(o0))      ) |
+                (static_cast<unsigned long long>(__half_as_ushort(o1)) << 16) |
+                (static_cast<unsigned long long>(__half_as_ushort(o2)) << 32) |
+                (static_cast<unsigned long long>(__half_as_ushort(o3)) << 48);
+            *reinterpret_cast<unsigned long long*>(O + o_idx) = packed;
         }
         // 统计值 (l, m) 只由 sub_lane==0 写入
         if (sub_lane == 0) {
