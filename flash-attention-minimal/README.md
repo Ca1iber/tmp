@@ -1,49 +1,123 @@
-# flash-attention-minimal
-A minimal re-implementation of Flash Attention with CUDA and PyTorch. 
-The official [implementation](https://github.com/Dao-AILab/flash-attention) can be quite daunting for a CUDA beginner
-(like myself), so this repo tries to be small and educational.
+# A Better FlashAttention Minimal
 
-* The entire forward pass is written in ~100 lines in `flash.cu`.
-* The variable names follow the notations from the original [paper](https://arxiv.org/abs/2205.14135).
+This repository is an optimized fork of
+[tspeterkim/flash-attention-minimal](https://github.com/tspeterkim/flash-attention-minimal).
+The goal is still educational: keep the code small enough to read, while pushing
+the minimal FlashAttention forward kernel closer to a practical CUDA
+implementation.
+
+Compared with the upstream version, this repo focuses on an FP16 forward path,
+cooperative row-level threading, packed global memory transport, shared-memory
+layout tuning, and Nsight Compute driven optimization.
+
+## Project Layout
+
+| Path | Purpose |
+| --- | --- |
+| `flash.cu` | Core CUDA implementation. It contains the generic FP16 forward kernel and the V15 `d=64` specialized kernel with scalarized output accumulators. |
+| `bench.py` | Benchmark script comparing this kernel with PyTorch `torch.nn.functional.scaled_dot_product_attention` backends. |
+| `verify_fa2.py` | Correctness checker against a plain FP32 attention reference and PyTorch SDPA backends. |
+| `ncu-rep-file/` | Nsight Compute `.ncu-rep` reports collected during the optimization process, including the V15 report. |
+
+Tensor Core experiments are present in separate `tensor_*` files, but they are
+not the focus of the current FP16 transport path.
+
+## Requirements
+
+- Linux with an NVIDIA GPU
+- CUDA toolkit
+- PyTorch with CUDA support
+- Ninja, required by `torch.utils.cpp_extension.load`
+- Nsight Compute, optional but recommended for reading the `.ncu-rep` files
+
+The current local development target is RTX 3060 / `sm_86`.
 
 ## Usage
-### Prerequisite
-* PyTorch (with CUDA)
-* `Ninja` for loading in C++
 
-### Benchmark
-Compare the wall-clock time between manual attention and minimal flash attention:
-```
+```bash
+python verify_fa2.py
 python bench.py
 ```
 
-Sample output on a [T4](https://aws.amazon.com/ec2/instance-types/g4/):
+`bench.py` JIT-compiles `main.cpp` and `flash.cu` into a PyTorch extension, then
+benchmarks the custom kernel against available PyTorch SDPA backends.
+
+## Benchmark
+
+### Upstream Baseline
+
+The original upstream benchmark reports:
+
+| Implementation | Runtime |
+| --- | ---: |
+| Upstream minimal attention, Self CPU time total | 11.452 ms |
+| Upstream minimal attention, Self CUDA time total | 3.908 ms |
+
+### Current V15 Runtime
+
+Command:
+
+```bash
+python bench.py
 ```
-=== profiling manual attention ===
-...
-Self CPU time total: 52.389ms
-Self CUDA time total: 52.545ms
 
-=== profiling minimal flash attention === 
-...  
-Self CPU time total: 11.452ms
-Self CUDA time total: 3.908ms
-```
-Speed-up achieved! 
+Shape used by the benchmark:
 
-### I don't have a GPU
-Try out this [online colab demo](https://colab.research.google.com/gist/tspeterkim/143bc7be7a845656817cf94c5228598e/demo-flash-attention-minimal.ipynb).
+| Parameter | Value |
+| --- | ---: |
+| Batch size | 16 |
+| Heads | 12 |
+| Sequence length | 64 |
+| Head dimension | 64 |
+| dtype | FP16 |
 
-## Caveats
-* No backward pass! To be honest, I found it a lot more complex than the forward pass, which was enough to show the
-use of shared memory to avoid large N^2 read/writes.
-* In the inner loop, I assign each thread to a row of the output matrix. This differs from the original implementation.
-* This thread-per-row simplification makes the matrix multiplications very slow. This is probably why for longer 
-sequences and larger block sizes, this gets slower than the manual implementation.
-* Q,K,Vs are in float32, unlike the original implementation which uses float16.
-* The block size is [fixed](https://github.com/tspeterkim/flash-attention-minimal/blob/9b7ca8ef4e6afdbfeb149a9cd488c8dea9af9ad6/flash.cu#L85) at compile time to 32.
+Measured runtime:
 
-## Todos
-- [ ] Add backward pass
-- [x] Speed up matmults -> Check out the `tensorcore` branch
-- [ ] Dynamically set block size
+| Implementation | Runtime | Relative to V15 |
+| --- | ---: | ---: |
+| This repo V15 minimal attention | 247.40 us / 0.247 ms | 1.00x |
+| PyTorch SDPA default | 46.78 us / 0.047 ms | 0.19x |
+| PyTorch SDPA FLASH_ATTENTION | 46.66 us / 0.047 ms | 0.19x |
+| PyTorch SDPA EFFICIENT_ATTENTION | 26.07 us / 0.026 ms | 0.11x |
+| PyTorch SDPA MATH | 349.26 us / 0.349 ms | 1.41x |
+
+The "Relative to V15" column is computed as `PyTorch runtime / V15 runtime`.
+Values below `1.0x` mean the PyTorch backend is faster than this minimal kernel;
+values above `1.0x` mean this minimal kernel is faster.
+
+Using the upstream CUDA total as a rough reference, V15 improves from
+`3.908 ms` to `0.247 ms`, about `15.8x` faster than the original minimal CUDA
+baseline.
+
+## Optimization Notes
+
+The V15 kernel keeps the minimal implementation style but applies several
+low-level CUDA optimizations:
+
+- FP16 global-memory transport with FP32 accumulation.
+- Four threads cooperate on one attention row.
+- Q/K/V shared-memory layout is split by sub-lane and padded to reduce bank
+  conflicts.
+- Packed half4 loads and stores reduce global memory instruction count.
+- The `d=64` path scalarizes the per-thread output accumulators as `o0..o15` to
+  avoid local-memory spills from dynamic indexing.
+- The output writeback path uses a 4x4 shuffle transpose so stores fill 32B
+  sectors more efficiently.
+
+Nsight Compute reports for intermediate versions are stored in `ncu-rep-file/`.
+
+## Limitations
+
+- Forward pass only; no backward kernel is implemented.
+- The current kernel assumes `N % 32 == 0`.
+- The current FP16 path supports `d` in `{16, 32, 48, 64}`.
+- V15 is optimized for the `d=64` path.
+- This repository is educational and intentionally much smaller than production
+  FlashAttention implementations.
+
+## Upstream Credit
+
+This project is based on
+[tspeterkim/flash-attention-minimal](https://github.com/tspeterkim/flash-attention-minimal),
+which provides a compact and readable CUDA/PyTorch implementation of
+FlashAttention.

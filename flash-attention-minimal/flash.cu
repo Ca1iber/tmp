@@ -6,6 +6,32 @@
 #include <cstdlib>
 #include <cmath>
 
+/*
+ * flash.cu
+ * --------
+ * This file implements minimal_attn.forward(q, k, v), exposed through the
+ * PyTorch C++ extension.
+ *
+ * Tensor contract:
+ *   Q, K, V, O: [B, nh, N, d], contiguous, FP16.
+ *   The current kernel fixes Br=Bc=32 and requires N to be divisible by 32.
+ *   d supports 16/32/48/64; d=64 uses the specialized forward_kernel_d64 path.
+ *
+ * Kernel structure:
+ *   1. Each CUDA block handles one Q tile, Br x d, for one (batch, head) plane.
+ *   2. 128 threads form 4 warps; every 4 threads cooperate on one token row.
+ *   3. Each thread owns one quarter of the d dimension. Partial dot products are
+ *      reduced inside the 4-thread row group with warp shuffles.
+ *   4. K/V tiles are streamed along the sequence dimension. The online softmax
+ *      state row_m/row_l is maintained per row, so the full N x N attention
+ *      matrix is never materialized.
+ *   5. Q/K/V in shared memory are split by sub-lane and padded to reduce
+ *      segment-stride bank conflicts. The d=64 output path uses a 4x4 shuffle
+ *      transpose so global stores better fill 32B sectors.
+ */
+
+// Read a non-negative integer environment variable for benchmarking/debugging.
+// Invalid or missing values fall back to default_value.
 static int get_env_int(const char* name, int default_value) {
     const char* value = std::getenv(name);
     if (value == nullptr || value[0] == '\0') {
@@ -15,6 +41,8 @@ static int get_env_int(const char* name, int default_value) {
     return parsed >= 0 ? parsed : default_value;
 }
 
+// CUDA does not provide a convenient standard constructor from uint32_t to
+// half2, so this union is used for bit reinterpretation.
 union Half2Bits {
     unsigned int u;
     half2 h;
@@ -22,6 +50,15 @@ union Half2Bits {
 
 __device__ __forceinline__
 void load_half4_as_float4(const half* ptr, float& f0, float& f1, float& f2, float& f3) {
+    /*
+     * Load four consecutive half values with one 64-bit transaction, then
+     * convert them to float for FP32 accumulation.
+     *
+     * Compared with four scalar half loads, this reduces global load instruction
+     * count and makes each thread's contiguous d-slice load pattern cleaner. The
+     * caller must ensure ptr is aligned for four half values and does not cross
+     * the row boundary.
+     */
     uint2 bits = *reinterpret_cast<const uint2*>(ptr);
     Half2Bits lo;
     Half2Bits hi;
@@ -38,6 +75,7 @@ void load_half4_as_float4(const half* ptr, float& f0, float& f1, float& f2, floa
 
 __device__ __forceinline__
 unsigned long long pack_half4(half h0, half h1, half h2, half h3) {
+    // Pack four half values into one 64-bit word for a single 8B global store.
     return (static_cast<unsigned long long>(__half_as_ushort(h0))      ) |
            (static_cast<unsigned long long>(__half_as_ushort(h1)) << 16) |
            (static_cast<unsigned long long>(__half_as_ushort(h2)) << 32) |
@@ -51,26 +89,47 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
     int tx = threadIdx.x;
     int bx = blockIdx.x; int by = blockIdx.y;  // batch and head index
 
-    // Offset into Q,K,V,O,l,m - different for each batch and head
+    // This block owns one batch/head plane. qkv_offset/lm_offset are the linear
+    // starts of that plane for Q/K/V/O and l/m respectively.
     int qkv_offset = (bx * gridDim.y * N * d) + (by * N * d);
     int lm_offset = (bx * gridDim.y * N) + (by * N);
 
     /*
-     * 解耦 blockDim 和 tile row count：
-     * - Bc=Br=32 (tile row count)，blockDim=128 (threads)
-     * - 每 4 个线程协作处理一个 Q/K/V row，分 d 维度为 4 段 (sub_lane)
-     * - 内积通过 warp shuffle 归约 4 个部分和
+     * Thread-to-data mapping:
+     *   Br = Bc = 32 means each Q/K/V tile has 32 rows.
+     *   blockDim = 128, so each row is handled by 4 threads. Each of those
+     *   threads owns one quarter of the d dimension.
      *
-     * threadIdx.x → row = tx/4 (哪个 token 行), sub_lane = tx%4 (d 维度的哪一段)
-     * warp 0: threads 0-3→row0, 4-7→row1, ..., 28-31→row7
-     * warp 1: threads 32-35→row8, ... 类推
+     *   row      = tx / 4: token row owned by this thread group.
+     *   sub_lane = tx % 4: d-dimension segment owned by this thread.
+     *
+     * One warp contains 8 independent row groups:
+     *   threads  0.. 3 -> row 0
+     *   threads  4.. 7 -> row 1
+     *   ...
+     *   threads 28..31 -> row 7
+     *
+     * The QK dot product first produces one partial sum per sub_lane, then uses
+     * xor shuffles only inside the 4-thread row group. Rows do not interact.
      */
-    const int THREADS_PER_ROW = 4;  // 4 线程共担一行 d 维点积
-    const int N_SUB_D = d / THREADS_PER_ROW;  // 每线程负责 d 维度段长：16
-    const int row = tx / THREADS_PER_ROW;      // 当前线程负责的 Q/V/K 行
-    const int sub_lane = tx % THREADS_PER_ROW; // 当前线程在 d 维段的编号 (0~3)
+    const int THREADS_PER_ROW = 4;  // 4 threads cooperate on one d-dimensional dot product.
+    const int N_SUB_D = d / THREADS_PER_ROW;  // d-slice length owned by each thread.
+    const int row = tx / THREADS_PER_ROW;      // Q/K/V row owned by this thread group.
+    const int sub_lane = tx % THREADS_PER_ROW; // d-slice id within the row group.
 
-    // Define SRAM for Q,K,V,S. Q/K/V use per-sub-lane padding to avoid segment-stride bank conflicts.
+    /*
+     * Shared memory layout:
+     *
+     *   Qi: Br x [4 x (N_SUB_D + 1)]
+     *   Kj: Bc x [4 x (N_SUB_D + 1)]
+     *   Vj: Bc x [4 x (N_SUB_D + 1)]
+     *   S : Br x (Bc + 1)
+     *
+     * Q/K/V are split into 4 sub-lane segments, with one float of padding at the
+     * end of each segment. This reduces repeated shared-memory bank conflicts
+     * for Qi[row][sub_lane][x] and Kj[y][sub_lane][x] accesses. S also gets one
+     * padded column to avoid a perfectly aligned row stride.
+     */
     extern __shared__ float sram[];
     const int Q_sub_stride = N_SUB_D + 1;
     const int K_sub_stride = N_SUB_D + 1;
@@ -89,30 +148,37 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
     float* Vj = &sram[Qi_sram + Kj_sram];
     float* S  = &sram[Qi_sram + Kj_sram + Vj_sram];
 
-    /*
-     * O_reg 大小为 N_SUB_D (16)，而不是 d (64)：
-     * 每个线程只累积自己负责的 d 段，减少寄存器压力
-     */
-    float O_reg[16];  // 实际只用前 N_SUB_D 个 (16)
+    // Each thread stores only its N_SUB_D output columns; a full O row is spread
+    // across the 4 sub_lanes.
+    float O_reg[16];  // Only the first N_SUB_D entries are used.
 
     for (int i = 0; i < Tr; i++) {
 
-        /*
-         * 加载 Qi 到 SRAM：
-         * 128 线程覆盖 Br=32 行，每行 4 线程；HBM half 标量读入，转为 float 写 shared
-         */
+        // Load the current Q tile. Each thread moves four consecutive half values
+        // per loop iteration until its d/4 slice is covered.
         const int Qi_tile_offset = qkv_offset + (tile_size * i);
         for (int x = 0; x < N_SUB_D; x += 4) { // x = 0, 4, 8, 12
-            const int col = x * THREADS_PER_ROW + sub_lane * 4; // 这里每个x迭代，每个线程就从自己负责的16个half里拿连续的四个转换类型然后放进SRAM 
-            // x * THREADS_PER_ROW 是控制拿第几组“4 个 float”，sub_lane * 4 控制的是
-            // 我在纸上画了一下，x = 0 时 sub_lane 0 搬运了Q[0-3]，sub_lane 1 搬运了Q[4-7], sub_lane 2 搬运了Q[8-11]，sub_lane 3 搬运了Q[12-15]而这四个 sublane 对应的就是
-            // tx0-3，所以x等于0就是四个线程搬完了属于tx = 0 处理的那16个元素
+            /*
+             * col is the HBM starting column of this thread's 4-half vector load.
+             * For d=64, N_SUB_D=16:
+             *   x=0: sub_lane 0/1/2/3 load col 0/4/8/12.
+             *   x=4: sub_lane 0/1/2/3 load col 16/20/24/28.
+             *   ...
+             * Together, the four sub_lanes cover the whole 64-element row.
+             */
+            const int col = x * THREADS_PER_ROW + sub_lane * 4;
             const int q_idx = Qi_tile_offset + row * d + col;
             float q0, q1, q2, q3;
-            load_half4_as_float4(Q + q_idx, q0, q1, q2, q3); // => 四条 load 指令合成一条，解决 global load access pattern
+            load_half4_as_float4(Q + q_idx, q0, q1, q2, q3); // Replace four scalar loads with one packed load.
             const int q_seg = col / N_SUB_D;
             const int q_seg_col = col - q_seg * N_SUB_D;
             const int q_smem = row * Q_row_stride + q_seg * Q_sub_stride + q_seg_col;
+            /*
+             * Rotate q0..q3 into the 4 sub-lane segments of this row. This does
+             * not change the math; it makes later Qi[row][sub_lane][x] reads
+             * match the 4-thread row-group access pattern and works with the
+             * padding above to reduce bank conflicts.
+             */
             const int q_off0 = sub_lane;
             const int q_off1 = (sub_lane + 1) & 3;
             const int q_off2 = (sub_lane + 2) & 3;
@@ -125,31 +191,31 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
             Qi[q_smem + q_off1] = q_val1;
             Qi[q_smem + q_off2] = q_val2;
             Qi[q_smem + q_off3] = q_val3;
-            /**
-             * v8 baseline scalar-load pattern was:
-             *   instruction 1: Q[0], Q[4], Q[8], Q[12]
-             *   instruction 2: Q[1], Q[5], Q[9], Q[13]
-             *   instruction 3: Q[2], Q[6], Q[10], Q[14]
-             *   instruction 4: Q[3], Q[7], Q[11], Q[15]
-             * This packed-load experiment replaces those four global loads with one 64-bit load.
-             */
         }
         __syncthreads();
 
-        // FA2: 每行用 row_m (log-sum-exp 参考点) 和 row_l (概率和)
+        /*
+         * Online softmax state:
+         *   row_m: maximum score seen so far for this Q row.
+         *   row_l: accumulated sum(exp(score - row_m)) under the row_m reference.
+         *   O_reg: unnormalized numerator
+         *          sum_j exp(score_j - row_m) * V_j, before division by row_l.
+         *
+         * For each K/V tile, compute the new maximum row_m_new, rescale the old
+         * O_reg by exp(row_m - row_m_new), then add the current tile's
+         * P_tilde * V contribution.
+         */
         float row_m = -INFINITY;
         float row_l = 0.0f;
         for (int x = 0; x < N_SUB_D; x++) {
-            O_reg[x] = 0.0f;  // 只清零自己的段
+            O_reg[x] = 0.0f;  // Clear only this thread's d-slice.
         }
 
-        // 内循环：遍历 K/V tile
+        // Inner loop over K/V tiles.
         for (int j = 0; j < Tc; j++) {
 
-            /*
-             * 加载 Kj, Vj 到 SRAM：
-             * 128 线程覆盖 Bc=32 行，每行 4 线程；HBM half 标量读入，转为 float 写 shared
-             */
+            // Load the current K/V tile. K and V use the same sub-lane segmented
+            // and padded shared-memory layout as Q.
             const int KV_tile_offset = qkv_offset + (tile_size * j);
             for (int x = 0; x < N_SUB_D; x += 4) {      // x = 0, 4, 8, 12
                 const int col = x * THREADS_PER_ROW + sub_lane * 4;
@@ -163,15 +229,10 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
                 const int kv_seg_col = col % N_SUB_D;
                 const int k_smem = row * K_row_stride + kv_seg * K_sub_stride + kv_seg_col;
                 const int v_smem = row * V_row_stride + kv_seg * V_sub_stride + kv_seg_col;
-                /**
-                 *   row0:  0,  4,  8, 12
-                     row1:  4,  8, 12, 16
-                     row2:  8, 12, 16, 20
-                     row3: 12, 16, 20, 24
-                     row4: 16, 20, 24, 28
-                     row5: 20, 24, 28,  0
-                     row6: 24, 28,  0,  4
-                     row7: 28,  0,  4,  8
+                /*
+                 * As with Q, rotate the contiguous half4 load into four sub-lane
+                 * segments. Later QK and PV stages can then read each thread's
+                 * own contiguous N_SUB_D slice by sub_lane.
                  */
                 int off0 = sub_lane;
                 int off1 = (sub_lane + 1) & 3;
@@ -196,8 +257,12 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
             float row_m_new = -INFINITY;
 
             /*
-             * S = QK^T: 每线程算出自己 d 段的局部点积,
-             * 然后用 warp shuffle (xor 2, xor 1) 把 4 个部分和归约成全量
+             * S = QK^T:
+             *   For a fixed Q row and K row y, each sub_lane computes a partial
+             *   dot product over d/4 dimensions.
+             *   Two xor shuffles inside the 4-thread row group combine the four
+             *   partial sums into the full score. Since THREADS_PER_ROW=4,
+             *   xor 2 followed by xor 1 covers lanes 0..3.
              */
             for (int y = 0; y < Bc; y++) {
                 float local_sum = 0;
@@ -205,40 +270,28 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
                     local_sum += Qi[row * Q_row_stride + sub_lane * Q_sub_stride + x]
                                * Kj[y   * K_row_stride + sub_lane * K_sub_stride + x];
                 }
-                // warp shuffle 归约: 4 线程的部分和 → 完整点积
+                // Warp-shuffle reduction: four partial sums -> one full dot product.
                 float sum = local_sum;
                 sum += __shfl_xor_sync(0xffffffff, sum, 2);  // sub_lane 0<->2, 1<->3
                 sum += __shfl_xor_sync(0xffffffff, sum, 1);  // sub_lane 0<->1, 2<->3
-                // 此时 4 个线程的 sum 完全相同
-                /**
-                 *  对，tx 是 0~127。128 个线程，每 4 线程一行：
-                    tx=0,1,2,3     → row 0 (sub_lane 0,1,2,3)
-                    tx=4,5,6,7     → row 1
-                    ...
-                    tx=28..31      → row 7  ← warp 0 结束 (8行 × 4人 = 32 = 1 warp)
-                    ─────────────────────────
-                    tx=32..35      → row 8  ← warp 1 开始
-                    ...
-                    tx=60..63      → row 15
-                    ─────────────────────────
-                    tx=64..95      → row 16~23 ← warp 2
-                    ─────────────────────────
-                    tx=96..127     → row 24~31 ← warp 3
-
-                    128 线程 = 4 warps × 8 行/warp × 4 子线程/行 = 32 行 = Br。完美覆盖，没有浪费任何一个线程。每个 warp 里的 8 行各自独立做 shuffle 归约，互不干扰。
-                 */
+                // At this point all four threads in the row group hold the same sum.
                 sum *= softmax_scale;
-                // sub_lane==0 写入 S，避免 4x 冗余写
+                // Only sub_lane 0 writes S to avoid four redundant stores.
                 if (sub_lane == 0) {
                     S[row * S_stride + y] = sum;
                 }
                 if (sum > row_m_new)
-                    row_m_new = sum;  // 4 线程同值，不会冲突
+                    row_m_new = sum;  // Same value in the 4-thread group.
             }
 
             /*
-             * 将 S 原地改写为 P_tilde = exp(S - row_m_new), 同时求 row_l_new
-             * 只 sub_lane==0 执行以避免冗余计算
+             * Rewrite S in-place as the current tile's unnormalized probability:
+             *   P_tilde = exp(S - row_m_new)
+             * and compute row_l_new = sum(P_tilde).
+             *
+             * Only sub_lane 0 performs exp and summation. row_l_new and
+             * row_m_new are then broadcast to the other sub_lanes in the same
+             * 4-thread row group.
              */
             float row_l_new = 0.0f;
             if (sub_lane == 0) {
@@ -247,13 +300,11 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
                     row_l_new += S[row * S_stride + y];
                 }
             }
-            const int lane = threadIdx.x & 31;      // tx 在 warp 中的编号（0 ~ 31）
-            const int row_base = lane & ~3;         /**
-                                                    把低两位清零 0, 0, 0, 0, 
-                                                               4, 4, 4, 4, 
-                                                               8, 8, 8, 8...*/ 
+            const int lane = threadIdx.x & 31;      // Lane id within the warp.
+            const int row_base = lane & ~3;         // First lane of this row group.
             row_l_new = __shfl_sync(0xffffffff, row_l_new, row_base);
             row_m_new = __shfl_sync(0xffffffff, row_m_new, row_base);
+            // Convert old accumulated values from the row_m reference to row_m_new.
             float scale_old = __expf(row_m - row_m_new);
             for (int x = 0; x < N_SUB_D; x++) {
                 O_reg[x] = scale_old * O_reg[x];
@@ -261,43 +312,47 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
 
             /*
              * Accumulate P_tilde * V into O:
-             * 每线程只负责自己 d 段 (N_SUB_D 列) 的加权累加
+             * each thread accumulates only its own d-slice (N_SUB_D columns).
+             * O_reg is still the numerator under the row_m_new reference; the
+             * final division by row_l is delayed until all K/V tiles are scanned.
              */
-            for (int x = 0; x < N_SUB_D; x++) {  // 当前 thread 依次计算自己负责的 16 个输出列
+            for (int x = 0; x < N_SUB_D; x++) {  // Iterate over this thread's output columns.
                 float pv = 0;
                 for (int y = 0; y < Bc; y++) {
-                    pv += S[row * S_stride + y]           // P[y], sub_lane==0 写完后所有线程读
+                    pv += S[row * S_stride + y]           // P[y], written by sub_lane 0 and read by all.
                         * Vj[y * V_row_stride + sub_lane * V_sub_stride + x];
                 }
                 O_reg[x] += pv;
             }
 
-            // 更新循环不变值 (4 线程同值)
+            // Update online softmax state. row_l/row_m stay identical across the
+            // 4 threads in the same row group.
             row_l = (__expf(row_m - row_m_new) * row_l) + row_l_new;
             row_m = row_m_new;
             __syncthreads();
         }
 
         /*
-         * 最终归一化：O_reg / row_l，cast 为 half 写回 HBM
-         * 每线程只写自己 d 段对应的 O 列
+         * Final normalization: divide O_reg by row_l, cast to half, and write
+         * back to HBM. Each thread writes only its own d-slice of O.
          */
         const int O_tile_offset = qkv_offset + (tile_size * i);
         if (N_SUB_D == 16) {
             /*
              * d=64 writeback transpose:
-             * 每个 sub_lane 原本持有 4 个 packed chunk：
+             * Each sub_lane originally owns four packed chunks:
              *   packed0/1/2/3 = O_reg[0:4] / O_reg[4:8] / O_reg[8:12] / O_reg[12:16]
              *
-             * 原始 chunk 布局是 [sub_lane][sub_sub_lane]，写 HBM 时会变成
-             * sub_lane 0/1/2/3 分别写 col 0/16/32/48，仍然只使用每个 32B sector 的 8B。
+             * The raw chunk layout is [sub_lane][sub_sub_lane]. If written
+             * directly to HBM, sub_lane 0/1/2/3 write columns 0/16/32/48 and
+             * use only 8B out of each 32B sector.
              *
-             * 这里做 4x4 transpose：
+             * This performs a 4x4 transpose:
              *   new_sub_lane     = old_sub_sub_lane
              *   new_sub_sub_lane = old_sub_lane
-             * 等价于 sub_sub_lane_resort = 4 * old_sub_sub_lane + old_sub_lane。
-             * transpose 后，同一轮 4 个 sub_lane 写 col 0~15、16~31、32~47、48~63，
-             * 每轮 4 * 8B = 32B，刚好填满一个 global store sector。
+             * equivalent to sub_sub_lane_resort = 4 * old_sub_sub_lane + old_sub_lane.
+             * After the transpose, the four sub_lanes write columns
+             * 0..15, 16..31, 32..47, and 48..63 in coalesced 32B sectors.
              */
             const unsigned int row_mask = 0xffffffffu;
             unsigned long long packed0 = pack_half4(
@@ -346,9 +401,9 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
             *reinterpret_cast<unsigned long long*>(O + O_tile_offset + row * d + 3 * N_SUB_D + sub_lane * 4) = packed3;
         } else {
             // Non-d64 fallback keeps v13 packed store; d32 is a 4x2 layout, not the 4x4 case above.
-            for (int x = 0; x < N_SUB_D; x += 4) {  // 每次循环打包 4 个连续的 O_reg 元素。
+            for (int x = 0; x < N_SUB_D; x += 4) {  // Pack four consecutive O_reg values per loop.
                 const int o_idx = O_tile_offset + row * d + sub_lane * N_SUB_D + x;
-                const half o0 = __float2half(O_reg[x + 0] / row_l);     //当前 thread 负责的输出段里，连续 4 个列的结果。
+                const half o0 = __float2half(O_reg[x + 0] / row_l);     // Four columns owned by this thread.
                 const half o1 = __float2half(O_reg[x + 1] / row_l);
                 const half o2 = __float2half(O_reg[x + 2] / row_l);
                 const half o3 = __float2half(O_reg[x + 3] / row_l);
@@ -356,7 +411,13 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
                 *reinterpret_cast<unsigned long long*>(O + o_idx) = packed;
             }
         }
-        // 统计值 (l, m) 只由 sub_lane==0 写入
+        /*
+         * l/m are debug/stat tensors matching the FlashAttention paper notation:
+         *   m stores the final max score for each row.
+         *   l stores logsumexp = m + log(sum(exp(score - m))).
+         * forward() currently returns only O, but keeping l/m in the kernel makes
+         * future backward work or debug printouts easier.
+         */
         if (sub_lane == 0) {
             m[lm_offset + (Br * i) + row] = row_m;
             l[lm_offset + (Br * i) + row] = row_m + __logf(row_l);
@@ -369,6 +430,18 @@ __global__
 void forward_kernel_d64(const half* Q, const half* K, const half* V, const int N,
                     const int Tc, const int Tr, const int Bc, const int Br, const float softmax_scale,
                     float* l, float *m, half* O) {
+    /*
+     * d=64 specialized version.
+     *
+     * forward_kernel_v2 supports d=16/32/48/64 and stores each thread's d/4
+     * output accumulators in O_reg[x]. In profiling, the dynamic indexing in the
+     * d=64 case can make the compiler spill O_reg to local memory. This version
+     * explicitly expands the 16 accumulators as o0..o15 and uses fixed indices in
+     * the PV loop, which helps keep them in registers.
+     *
+     * Apart from the accumulator expansion, the thread mapping, shared-memory
+     * layout, online softmax, and d64 4x4 output transpose match the generic path.
+     */
     int tx = threadIdx.x;
     int bx = blockIdx.x; int by = blockIdx.y;
 
@@ -426,7 +499,8 @@ void forward_kernel_d64(const half* Q, const half* K, const half* V, const int N
         float row_m = -INFINITY;
         float row_l = 0.0f;
 
-        // d64 specialized path: keep the 16 per-thread O accumulators as named scalars.
+        // Each thread owns 16 output columns. Explicit scalar names avoid the
+        // dynamic O_reg[x] indexing that can lead to local memory.
         float o0 = 0.0f;
         float o1 = 0.0f;
         float o2 = 0.0f;
@@ -527,9 +601,10 @@ void forward_kernel_d64(const half* Q, const half* K, const half* V, const int N
             o15 *= scale_old;
 
             /*
-             * 原 v14 这里是 O_reg[x] += pv，x 是运行时变量，所以 O_reg 被放到 local memory。
-             * v15 把 x 维度完全展开成 o0~o15，避免动态索引；同时 y 放到外层，
-             * 每次读取一个 S[row,y] 后连续更新 16 个输出累加器。
+             * Keep PV accumulation fully expanded as well:
+             *   generic form: for x: O_reg[x] += p * V[x].
+             * Here the x dimension is manually expanded into o0..o15, reducing
+             * dynamic addressing and reusing the same p across 16 consecutive FMAs.
              */
             for (int y = 0; y < Bc; y++) {
                 const float p = S[row * S_stride + y];
@@ -609,9 +684,16 @@ void forward_kernel_d64(const half* Q, const half* K, const half* V, const int N
     }
 }
 
-// Q => (B, T, h_num, h_dim) 
+/*
+ * PyTorch extension entry point.
+ *
+ * Python passes tensors as [B, nh, N, d], i.e. batch, head, sequence, head_dim.
+ * This function checks inputs, allocates output/stat tensors, computes dynamic
+ * shared-memory size, and launches the CUDA kernel.
+ */
 torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
-    // TODO: determine Bc, Br dynamically
+    // TODO: Br/Bc are fixed at 32 for now. A future version can select them
+    // dynamically from N, d, shared-memory usage, and occupancy.
     const int Bc = 32; const int Br = 32;
 
     TORCH_CHECK(Q.is_cuda() && K.is_cuda() && V.is_cuda(), "Q, K, V must be CUDA tensors");
@@ -631,13 +713,26 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     const int Tr = static_cast<int>(std::ceil(static_cast<float>(N) / Br));
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(d));
 
-    // Initialize O, l, m to HBM
+    /*
+     * O is the final output. l/m store per-row online-softmax statistics.
+     * The Python binding currently returns only O, but l/m are kept in the
+     * kernel for future verification/debugging or backward extensions.
+     */
     auto O = torch::zeros_like(Q);
     auto stats_options = Q.options().dtype(torch::kFloat32);
     auto l = torch::zeros({B, nh, N}, stats_options);
     auto m = torch::full({B, nh, N}, -INFINITY, stats_options);
 
-    // Calculate SRAM size needed per block (Q/K/V use per-sub-lane padding)
+    /*
+     * Dynamic shared-memory size:
+     *   Q tile: Br rows
+     *   K tile: Bc rows
+     *   V tile: Bc rows
+     *   S tile: Br x Bc
+     *
+     * Each Q/K/V sub-lane segment has one padded float, and each S row has one
+     * padded column.
+     */
     const int THREADS_PER_ROW = 4;
     const int N_SUB_D = d / THREADS_PER_ROW;
     const int qkv_row_stride = THREADS_PER_ROW * (N_SUB_D + 1);
@@ -653,6 +748,18 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     dim3 grid_dim(B, nh);          // (batch, head)
     dim3 block_dim(Br * THREADS_PER_ROW);  // 128 threads per block (4 warps)
 
+    /*
+     * Optional C++/CUDA-side kernel timing.
+     *
+     * benchmark.py normally times with Python-side CUDA events, which include
+     * extension call overhead, launch overhead, and kernel execution. When
+     * MEASURE_KERNEL_TIME=1, forward() also records CUDA events immediately
+     * around the kernel launch and prints an average after target_launches.
+     *
+     * Environment variables:
+     *   MEASURE_KERNEL_SKIP   number of launches to skip, usually warmup.
+     *   MEASURE_KERNEL_ITERS  number of launches included in the average.
+     */
     const char* measure_env = std::getenv("MEASURE_KERNEL_TIME");
     const bool measure_kernel_time = (measure_env != nullptr) && (measure_env[0] == '1');
     static bool timing_configured = false;
@@ -693,6 +800,8 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     nvtxRangePushA("minimal_attn_forward");
     const char* kernel_name = "forward_kernel_v2";
     if (d == 64) {
+        // d=64 is the main optimized path and uses the fully expanded
+        // register-accumulator kernel.
         kernel_name = "forward_kernel_d64";
         forward_kernel_d64<<<grid_dim, block_dim, sram_size>>>(
             reinterpret_cast<const half*>(Q.data_ptr<at::Half>()),
@@ -703,6 +812,8 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
             reinterpret_cast<half*>(O.data_ptr<at::Half>())
         );
     } else {
+        // Other d values use the generic FP16 transport path with the same Br/Bc
+        // and 4-thread-row mapping.
         forward_kernel_v2<<<grid_dim, block_dim, sram_size>>>(
             reinterpret_cast<const half*>(Q.data_ptr<at::Half>()),
             reinterpret_cast<const half*>(K.data_ptr<at::Half>()),
