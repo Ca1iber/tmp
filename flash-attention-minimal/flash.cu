@@ -365,6 +365,250 @@ void forward_kernel_v2(const half* Q, const half* K, const half* V, const int N,
     }
 }
 
+__global__
+void forward_kernel_d64(const half* Q, const half* K, const half* V, const int N,
+                    const int Tc, const int Tr, const int Bc, const int Br, const float softmax_scale,
+                    float* l, float *m, half* O) {
+    int tx = threadIdx.x;
+    int bx = blockIdx.x; int by = blockIdx.y;
+
+    const int d = 64;
+    const int qkv_offset = (bx * gridDim.y * N * d) + (by * N * d);
+    const int lm_offset = (bx * gridDim.y * N) + (by * N);
+
+    const int THREADS_PER_ROW = 4;
+    const int N_SUB_D = 16;
+    const int row = tx / THREADS_PER_ROW;
+    const int sub_lane = tx % THREADS_PER_ROW;
+
+    extern __shared__ float sram[];
+    const int Q_sub_stride = N_SUB_D + 1;
+    const int K_sub_stride = N_SUB_D + 1;
+    const int V_sub_stride = N_SUB_D + 1;
+    const int Q_row_stride = THREADS_PER_ROW * Q_sub_stride;
+    const int K_row_stride = THREADS_PER_ROW * K_sub_stride;
+    const int V_row_stride = THREADS_PER_ROW * V_sub_stride;
+    const int S_stride = Bc + 1;
+    const int Qi_sram = Br * Q_row_stride;
+    const int Kj_sram = Bc * K_row_stride;
+    const int Vj_sram = Bc * V_row_stride;
+    const int tile_size = Bc * d;
+    float* Qi = sram;
+    float* Kj = &sram[Qi_sram];
+    float* Vj = &sram[Qi_sram + Kj_sram];
+    float* S  = &sram[Qi_sram + Kj_sram + Vj_sram];
+
+    for (int i = 0; i < Tr; i++) {
+        const int Qi_tile_offset = qkv_offset + (tile_size * i);
+        for (int x = 0; x < N_SUB_D; x += 4) {
+            const int col = x * THREADS_PER_ROW + sub_lane * 4;
+            const int q_idx = Qi_tile_offset + row * d + col;
+            float q0, q1, q2, q3;
+            load_half4_as_float4(Q + q_idx, q0, q1, q2, q3);
+            const int q_seg = col / N_SUB_D;
+            const int q_seg_col = col - q_seg * N_SUB_D;
+            const int q_smem = row * Q_row_stride + q_seg * Q_sub_stride + q_seg_col;
+            const int q_off0 = sub_lane;
+            const int q_off1 = (sub_lane + 1) & 3;
+            const int q_off2 = (sub_lane + 2) & 3;
+            const int q_off3 = (sub_lane + 3) & 3;
+            const float q_val0 = (q_off0 == 0) ? q0 : ((q_off0 == 1) ? q1 : ((q_off0 == 2) ? q2 : q3));
+            const float q_val1 = (q_off1 == 0) ? q0 : ((q_off1 == 1) ? q1 : ((q_off1 == 2) ? q2 : q3));
+            const float q_val2 = (q_off2 == 0) ? q0 : ((q_off2 == 1) ? q1 : ((q_off2 == 2) ? q2 : q3));
+            const float q_val3 = (q_off3 == 0) ? q0 : ((q_off3 == 1) ? q1 : ((q_off3 == 2) ? q2 : q3));
+            Qi[q_smem + q_off0] = q_val0;
+            Qi[q_smem + q_off1] = q_val1;
+            Qi[q_smem + q_off2] = q_val2;
+            Qi[q_smem + q_off3] = q_val3;
+        }
+        __syncthreads();
+
+        float row_m = -INFINITY;
+        float row_l = 0.0f;
+
+        // d64 specialized path: keep the 16 per-thread O accumulators as named scalars.
+        float o0 = 0.0f;
+        float o1 = 0.0f;
+        float o2 = 0.0f;
+        float o3 = 0.0f;
+        float o4 = 0.0f;
+        float o5 = 0.0f;
+        float o6 = 0.0f;
+        float o7 = 0.0f;
+        float o8 = 0.0f;
+        float o9 = 0.0f;
+        float o10 = 0.0f;
+        float o11 = 0.0f;
+        float o12 = 0.0f;
+        float o13 = 0.0f;
+        float o14 = 0.0f;
+        float o15 = 0.0f;
+
+        for (int j = 0; j < Tc; j++) {
+            const int KV_tile_offset = qkv_offset + (tile_size * j);
+            for (int x = 0; x < N_SUB_D; x += 4) {
+                const int col = x * THREADS_PER_ROW + sub_lane * 4;
+                const int kv_idx = KV_tile_offset + row * d + col;
+                float k0, k1, k2, k3;
+                float v0, v1, v2, v3;
+                load_half4_as_float4(K + kv_idx, k0, k1, k2, k3);
+                load_half4_as_float4(V + kv_idx, v0, v1, v2, v3);
+                const int kv_seg = col / N_SUB_D;
+                const int kv_seg_col = col % N_SUB_D;
+                const int k_smem = row * K_row_stride + kv_seg * K_sub_stride + kv_seg_col;
+                const int v_smem = row * V_row_stride + kv_seg * V_sub_stride + kv_seg_col;
+                int off0 = sub_lane;
+                int off1 = (sub_lane + 1) & 3;
+                int off2 = (sub_lane + 2) & 3;
+                int off3 = (sub_lane + 3) & 3;
+
+                float k_val0 = (off0 == 0) ? k0 : ((off0 == 1) ? k1 : ((off0 == 2) ? k2 : k3)); float v_val0 = (off0 == 0) ? v0 : ((off0 == 1) ? v1 : ((off0 == 2) ? v2 : v3));
+                float k_val1 = (off1 == 0) ? k0 : ((off1 == 1) ? k1 : ((off1 == 2) ? k2 : k3)); float v_val1 = (off1 == 0) ? v0 : ((off1 == 1) ? v1 : ((off1 == 2) ? v2 : v3));
+                float k_val2 = (off2 == 0) ? k0 : ((off2 == 1) ? k1 : ((off2 == 2) ? k2 : k3)); float v_val2 = (off2 == 0) ? v0 : ((off2 == 1) ? v1 : ((off2 == 2) ? v2 : v3));
+                float k_val3 = (off3 == 0) ? k0 : ((off3 == 1) ? k1 : ((off3 == 2) ? k2 : k3)); float v_val3 = (off3 == 0) ? v0 : ((off3 == 1) ? v1 : ((off3 == 2) ? v2 : v3));
+                Kj[k_smem + off0] = k_val0;
+                Kj[k_smem + off1] = k_val1;
+                Kj[k_smem + off2] = k_val2;
+                Kj[k_smem + off3] = k_val3;
+                Vj[v_smem + off0] = v_val0;
+                Vj[v_smem + off1] = v_val1;
+                Vj[v_smem + off2] = v_val2;
+                Vj[v_smem + off3] = v_val3;
+            }
+            __syncthreads();
+
+            float row_m_new = -INFINITY;
+            for (int y = 0; y < Bc; y++) {
+                float local_sum = 0;
+                for (int x = 0; x < N_SUB_D; x++) {
+                    local_sum += Qi[row * Q_row_stride + sub_lane * Q_sub_stride + x]
+                               * Kj[y   * K_row_stride + sub_lane * K_sub_stride + x];
+                }
+                float sum = local_sum;
+                sum += __shfl_xor_sync(0xffffffff, sum, 2);
+                sum += __shfl_xor_sync(0xffffffff, sum, 1);
+                sum *= softmax_scale;
+                if (sub_lane == 0) {
+                    S[row * S_stride + y] = sum;
+                }
+                if (sum > row_m_new) {
+                    row_m_new = sum;
+                }
+            }
+
+            float row_l_new = 0.0f;
+            if (sub_lane == 0) {
+                for (int y = 0; y < Bc; y++) {
+                    S[row * S_stride + y] = __expf(S[row * S_stride + y] - row_m_new);
+                    row_l_new += S[row * S_stride + y];
+                }
+            }
+            const int lane = threadIdx.x & 31;
+            const int row_base = lane & ~3;
+            row_l_new = __shfl_sync(0xffffffff, row_l_new, row_base);
+            row_m_new = __shfl_sync(0xffffffff, row_m_new, row_base);
+
+            const float scale_old = __expf(row_m - row_m_new);
+            o0 *= scale_old;
+            o1 *= scale_old;
+            o2 *= scale_old;
+            o3 *= scale_old;
+            o4 *= scale_old;
+            o5 *= scale_old;
+            o6 *= scale_old;
+            o7 *= scale_old;
+            o8 *= scale_old;
+            o9 *= scale_old;
+            o10 *= scale_old;
+            o11 *= scale_old;
+            o12 *= scale_old;
+            o13 *= scale_old;
+            o14 *= scale_old;
+            o15 *= scale_old;
+
+            /*
+             * 原 v14 这里是 O_reg[x] += pv，x 是运行时变量，所以 O_reg 被放到 local memory。
+             * v15 把 x 维度完全展开成 o0~o15，避免动态索引；同时 y 放到外层，
+             * 每次读取一个 S[row,y] 后连续更新 16 个输出累加器。
+             */
+            for (int y = 0; y < Bc; y++) {
+                const float p = S[row * S_stride + y];
+                const int v_base = y * V_row_stride + sub_lane * V_sub_stride;
+                o0  += p * Vj[v_base + 0];
+                o1  += p * Vj[v_base + 1];
+                o2  += p * Vj[v_base + 2];
+                o3  += p * Vj[v_base + 3];
+                o4  += p * Vj[v_base + 4];
+                o5  += p * Vj[v_base + 5];
+                o6  += p * Vj[v_base + 6];
+                o7  += p * Vj[v_base + 7];
+                o8  += p * Vj[v_base + 8];
+                o9  += p * Vj[v_base + 9];
+                o10 += p * Vj[v_base + 10];
+                o11 += p * Vj[v_base + 11];
+                o12 += p * Vj[v_base + 12];
+                o13 += p * Vj[v_base + 13];
+                o14 += p * Vj[v_base + 14];
+                o15 += p * Vj[v_base + 15];
+            }
+
+            row_l = (__expf(row_m - row_m_new) * row_l) + row_l_new;
+            row_m = row_m_new;
+            __syncthreads();
+        }
+
+        const int O_tile_offset = qkv_offset + (tile_size * i);
+        const unsigned int row_mask = 0xffffffffu;
+        unsigned long long packed0 = pack_half4(
+            __float2half(o0 / row_l), __float2half(o1 / row_l),
+            __float2half(o2 / row_l), __float2half(o3 / row_l));
+        unsigned long long packed1 = pack_half4(
+            __float2half(o4 / row_l), __float2half(o5 / row_l),
+            __float2half(o6 / row_l), __float2half(o7 / row_l));
+        unsigned long long packed2 = pack_half4(
+            __float2half(o8 / row_l), __float2half(o9 / row_l),
+            __float2half(o10 / row_l), __float2half(o11 / row_l));
+        unsigned long long packed3 = pack_half4(
+            __float2half(o12 / row_l), __float2half(o13 / row_l),
+            __float2half(o14 / row_l), __float2half(o15 / row_l));
+
+        const unsigned long long exchange01 = __shfl_xor_sync(
+            row_mask, (sub_lane & 1) == 0 ? packed1 : packed0, 1, THREADS_PER_ROW);
+        const unsigned long long exchange23 = __shfl_xor_sync(
+            row_mask, (sub_lane & 1) == 0 ? packed3 : packed2, 1, THREADS_PER_ROW);
+        if ((sub_lane & 1) == 0) {
+            packed1 = exchange01;
+            packed3 = exchange23;
+        } else {
+            packed0 = exchange01;
+            packed2 = exchange23;
+        }
+
+        const unsigned long long exchange02 = __shfl_xor_sync(
+            row_mask, (sub_lane & 2) == 0 ? packed2 : packed0, 2, THREADS_PER_ROW);
+        const unsigned long long exchange13 = __shfl_xor_sync(
+            row_mask, (sub_lane & 2) == 0 ? packed3 : packed1, 2, THREADS_PER_ROW);
+        if ((sub_lane & 2) == 0) {
+            packed2 = exchange02;
+            packed3 = exchange13;
+        } else {
+            packed0 = exchange02;
+            packed1 = exchange13;
+        }
+
+        *reinterpret_cast<unsigned long long*>(O + O_tile_offset + row * d + sub_lane * 4) = packed0;
+        *reinterpret_cast<unsigned long long*>(O + O_tile_offset + row * d + N_SUB_D + sub_lane * 4) = packed1;
+        *reinterpret_cast<unsigned long long*>(O + O_tile_offset + row * d + 2 * N_SUB_D + sub_lane * 4) = packed2;
+        *reinterpret_cast<unsigned long long*>(O + O_tile_offset + row * d + 3 * N_SUB_D + sub_lane * 4) = packed3;
+
+        if (sub_lane == 0) {
+            m[lm_offset + (Br * i) + row] = row_m;
+            l[lm_offset + (Br * i) + row] = row_m + __logf(row_l);
+        }
+        __syncthreads();
+    }
+}
+
 // Q => (B, T, h_num, h_dim) 
 torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     // TODO: determine Bc, Br dynamically
@@ -447,14 +691,27 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     }
 
     nvtxRangePushA("minimal_attn_forward");
-    forward_kernel_v2<<<grid_dim, block_dim, sram_size>>>(
-        reinterpret_cast<const half*>(Q.data_ptr<at::Half>()),
-        reinterpret_cast<const half*>(K.data_ptr<at::Half>()),
-        reinterpret_cast<const half*>(V.data_ptr<at::Half>()),
-        N, d, Tc, Tr, Bc, Br, softmax_scale,
-        l.data_ptr<float>(), m.data_ptr<float>(),
-        reinterpret_cast<half*>(O.data_ptr<at::Half>())
-    );
+    const char* kernel_name = "forward_kernel_v2";
+    if (d == 64) {
+        kernel_name = "forward_kernel_d64";
+        forward_kernel_d64<<<grid_dim, block_dim, sram_size>>>(
+            reinterpret_cast<const half*>(Q.data_ptr<at::Half>()),
+            reinterpret_cast<const half*>(K.data_ptr<at::Half>()),
+            reinterpret_cast<const half*>(V.data_ptr<at::Half>()),
+            N, Tc, Tr, Bc, Br, softmax_scale,
+            l.data_ptr<float>(), m.data_ptr<float>(),
+            reinterpret_cast<half*>(O.data_ptr<at::Half>())
+        );
+    } else {
+        forward_kernel_v2<<<grid_dim, block_dim, sram_size>>>(
+            reinterpret_cast<const half*>(Q.data_ptr<at::Half>()),
+            reinterpret_cast<const half*>(K.data_ptr<at::Half>()),
+            reinterpret_cast<const half*>(V.data_ptr<at::Half>()),
+            N, d, Tc, Tr, Bc, Br, softmax_scale,
+            l.data_ptr<float>(), m.data_ptr<float>(),
+            reinterpret_cast<half*>(O.data_ptr<at::Half>())
+        );
+    }
     nvtxRangePop();
 
     if (should_time) {
@@ -466,7 +723,7 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
         timed_launches += 1;
         if (timed_launches == target_launches) {
             double avg_us = total_us / static_cast<double>(target_launches);
-            printf("Kernel runtime avg (forward_kernel_v2, %d launches): %.3f us\n", target_launches, avg_us);
+            printf("Kernel runtime avg (%s, %d launches): %.3f us\n", kernel_name, target_launches, avg_us);
             printed_kernel_time = true;
         }
     }
