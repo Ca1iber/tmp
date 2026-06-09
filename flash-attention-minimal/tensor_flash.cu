@@ -50,7 +50,7 @@ void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d, const 
     wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, float> s_frag;
 
     wmma::fill_fragment(s_frag, 0.0f);
-
+    // k_start = 0, 16, 32, 48
     for (int k_start = 0; k_start < d; k_start += WMMA_K) {
         const half* q_tile = Qs + row_start * d + k_start;
         const half* k_tile = Ks + col_start * d + k_start;
@@ -63,8 +63,8 @@ void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d, const 
         s_frag.x[i] *= softmax_scale;
     }
 
-    float* s_tile = S + row_start * 32 + col_start;
-    wmma::store_matrix_sync(s_tile, s_frag, 32, wmma::mem_row_major);
+    float* s_tile = S + col_start * 32 + row_start;
+    wmma::store_matrix_sync(s_tile, s_frag, 32, wmma::mem_col_major);
 }
 
 __device__ __forceinline__
@@ -87,7 +87,7 @@ void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem, const int d) {
         const int row_start = tile_m * WMMA_M;
         const int col_start = tile_n * WMMA_N;
 
-        wmma::fragment<wmma::matrix_a, WMMA_M, WMMA_N, WMMA_K, half, wmma::row_major> p_frag;
+        wmma::fragment<wmma::matrix_a, WMMA_M, WMMA_N, WMMA_K, half, wmma::col_major> p_frag;
         wmma::fragment<wmma::matrix_b, WMMA_M, WMMA_N, WMMA_K, half, wmma::row_major> v_frag;
         wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, float> o_frag;
 
@@ -95,7 +95,7 @@ void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem, const int d) {
         wmma::load_matrix_sync(o_frag, o_tile, d, wmma::mem_row_major);
 
         for (int k_start = 0; k_start < 32; k_start += WMMA_K) {
-            const half* p_tile = P_h + row_start * 32 + k_start;
+            const half* p_tile = P_h + k_start * 32 + row_start;
             const half* v_tile = Vs + k_start * d + col_start;
             wmma::load_matrix_sync(p_frag, p_tile, 32);
             wmma::load_matrix_sync(v_frag, v_tile, d);
@@ -184,15 +184,15 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
                 // find max for present row
                 float tile_m = -INFINITY;
                 for (int col = 0; col < Bc; col++) {
-                    tile_m = fmaxf(tile_m, S[row * Bc + col]);
+                    tile_m = fmaxf(tile_m, S[col * Br + row]);
                 }
                 // merge it with history max
                 const float new_m = fmaxf(row_m[row], tile_m);
                 const float old_scale = __expf(row_m[row] - new_m);
                 float tile_l = 0.0f;
                 for (int col = 0; col < Bc; col++) {
-                    const float p = __expf(S[row * Bc + col] - new_m);
-                    P_h[row * Bc + col] = __float2half(p);
+                    const float p = __expf(S[col * Br + row] - new_m);
+                    P_h[col * Br + row] = __float2half(p);
                     tile_l += p;
                 }
                 row_l[row] = old_scale * row_l[row] + tile_l;
