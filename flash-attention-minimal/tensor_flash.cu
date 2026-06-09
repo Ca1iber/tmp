@@ -30,7 +30,8 @@ __device__ __forceinline__ T* align_ptr(unsigned char*& ptr) {
 }
 
 __device__ __forceinline__
-void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d, const float softmax_scale) {
+void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d,
+                   const int q_stride, const int k_stride, const float softmax_scale) {
     constexpr int WMMA_M = 16;
     constexpr int WMMA_N = 16;
     constexpr int WMMA_K = 16;
@@ -52,10 +53,10 @@ void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d, const 
     wmma::fill_fragment(s_frag, 0.0f);
     // k_start = 0, 16, 32, 48
     for (int k_start = 0; k_start < d; k_start += WMMA_K) {
-        const half* q_tile = Qs + row_start * d + k_start;
-        const half* k_tile = Ks + col_start * d + k_start;
-        wmma::load_matrix_sync(a_frag, q_tile, d);
-        wmma::load_matrix_sync(b_frag, k_tile, d);
+        const half* q_tile = Qs + row_start * q_stride + k_start;
+        const half* k_tile = Ks + col_start * k_stride + k_start;
+        wmma::load_matrix_sync(a_frag, q_tile, q_stride);
+        wmma::load_matrix_sync(b_frag, k_tile, k_stride);
         wmma::mma_sync(s_frag, a_frag, b_frag, s_frag);
     }
 
@@ -117,14 +118,16 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
     const int qkv_offset = (bx * gridDim.y * N * d) + (by * N * d);
     const int lm_offset = (bx * gridDim.y * N) + (by * N);
     const int tile_size = Bc * d;
+    const int q_stride = d + 8;
+    const int k_stride = d + 8;
 
     extern __shared__ __align__(16) unsigned char smem[];
     unsigned char* cursor = smem;
 
     half* Qs = align_ptr<half>(cursor);
-    cursor += Br * d * sizeof(half);
+    cursor += Br * q_stride * sizeof(half);
     half* Ks = align_ptr<half>(cursor);
-    cursor += Bc * d * sizeof(half);
+    cursor += Bc * k_stride * sizeof(half);
     half* Vs = align_ptr<half>(cursor);
     cursor += Bc * d * sizeof(half);
     float* S = align_ptr<float>(cursor);
@@ -149,7 +152,9 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
         // thread 127: idx = 127, 255, 383, ..., 2047
         // 128 threads move a Q-tile together
         for (int idx = tx; idx < Br * d; idx += blockDim.x) {
-            Qs[idx] = Q[q_tile_offset + idx];
+            const int row = idx / d;
+            const int col = idx - row * d;
+            Qs[row * q_stride + col] = Q[q_tile_offset + idx];
             O_smem[idx] = 0.0f;
         }
         // init the 32 Q-rows "m, l" status
@@ -170,12 +175,14 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
             // thread 127: idx = 127, 255, 383, ..., 2047
             // 128 threads move a K, V-tile together
             for (int idx = tx; idx < Bc * d; idx += blockDim.x) {
-                Ks[idx] = K[kv_tile_offset + idx];
+                const int row = idx / d;
+                const int col = idx - row * d;
+                Ks[row * k_stride + col] = K[kv_tile_offset + idx];
                 Vs[idx] = V[kv_tile_offset + idx];
             }
             __syncthreads();
 
-            wmma_qk_32x32(Qs, Ks, S, d, softmax_scale);
+            wmma_qk_32x32(Qs, Ks, S, d, q_stride, k_stride, softmax_scale);
             __syncthreads();
 
             // only 32 threads used, each thread in charge of one row (Br × Bc)
@@ -247,6 +254,8 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
 
     const int Tc = (N + Bc - 1) / Bc;
     const int Tr = (N + Br - 1) / Br;
+    const int q_stride = d + 8;
+    const int k_stride = d + 8;
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(d));
 
     auto O = torch::zeros_like(Q);
@@ -256,8 +265,8 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
 
     constexpr int align_slack = 16 * 8;
     const int sram_size =
-        (Br * d * static_cast<int>(sizeof(half))) +
-        (Bc * d * static_cast<int>(sizeof(half))) +
+        (Br * q_stride * static_cast<int>(sizeof(half))) +
+        (Bc * k_stride * static_cast<int>(sizeof(half))) +
         (Bc * d * static_cast<int>(sizeof(half))) +
         (Br * Bc * static_cast<int>(sizeof(float))) +
         (Br * Bc * static_cast<int>(sizeof(half))) +
