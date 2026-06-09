@@ -1,0 +1,345 @@
+#include <torch/types.h>
+#include <cuda_fp16.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <mma.h>
+#include <nvToolsExt.h>
+
+#include <cstdlib>
+#include <cmath>
+#include <cstdint>
+
+using namespace nvcuda;
+
+static int get_env_int(const char* name, int default_value) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') {
+        return default_value;
+    }
+    int parsed = std::atoi(value);
+    return parsed >= 0 ? parsed : default_value;
+}
+
+template <typename T>
+__device__ __forceinline__ T* align_ptr(unsigned char*& ptr) {
+    uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
+    raw = (raw + 15u) & ~static_cast<uintptr_t>(15u);
+    ptr = reinterpret_cast<unsigned char*>(raw);
+    T* out = reinterpret_cast<T*>(ptr);
+    return out;
+}
+
+__device__ __forceinline__
+void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d, const float softmax_scale) {
+    constexpr int WMMA_M = 16;
+    constexpr int WMMA_N = 16;
+    constexpr int WMMA_K = 16;
+
+    const int warp_id = threadIdx.x >> 5;
+    if (warp_id >= 4) {
+        return;
+    }
+
+    const int tile_m = warp_id >> 1;
+    const int tile_n = warp_id & 1;
+    const int row_start = tile_m * WMMA_M;
+    const int col_start = tile_n * WMMA_N;
+
+    wmma::fragment<wmma::matrix_a, WMMA_M, WMMA_N, WMMA_K, half, wmma::row_major> a_frag;
+    wmma::fragment<wmma::matrix_b, WMMA_M, WMMA_N, WMMA_K, half, wmma::col_major> b_frag;
+    wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, float> s_frag;
+
+    wmma::fill_fragment(s_frag, 0.0f);
+
+    for (int k_start = 0; k_start < d; k_start += WMMA_K) {
+        const half* q_tile = Qs + row_start * d + k_start;
+        const half* k_tile = Ks + col_start * d + k_start;
+        wmma::load_matrix_sync(a_frag, q_tile, d);
+        wmma::load_matrix_sync(b_frag, k_tile, d);
+        wmma::mma_sync(s_frag, a_frag, b_frag, s_frag);
+    }
+
+    for (int i = 0; i < s_frag.num_elements; ++i) {
+        s_frag.x[i] *= softmax_scale;
+    }
+
+    float* s_tile = S + row_start * 32 + col_start;
+    wmma::store_matrix_sync(s_tile, s_frag, 32, wmma::mem_row_major);
+}
+
+__device__ __forceinline__
+void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem, const int d) {
+    constexpr int WMMA_M = 16;
+    constexpr int WMMA_N = 16;
+    constexpr int WMMA_K = 16;
+
+    const int warp_id = threadIdx.x >> 5;
+    if (warp_id >= 4) {
+        return;
+    }
+
+    const int n_tiles = d >> 4;
+    const int total_tiles = 2 * n_tiles;
+
+    for (int tile_idx = warp_id; tile_idx < total_tiles; tile_idx += 4) {
+        const int tile_m = tile_idx / n_tiles;
+        const int tile_n = tile_idx - tile_m * n_tiles;
+        const int row_start = tile_m * WMMA_M;
+        const int col_start = tile_n * WMMA_N;
+
+        wmma::fragment<wmma::matrix_a, WMMA_M, WMMA_N, WMMA_K, half, wmma::row_major> p_frag;
+        wmma::fragment<wmma::matrix_b, WMMA_M, WMMA_N, WMMA_K, half, wmma::row_major> v_frag;
+        wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, float> o_frag;
+
+        float* o_tile = O_smem + row_start * d + col_start;
+        wmma::load_matrix_sync(o_frag, o_tile, d, wmma::mem_row_major);
+
+        for (int k_start = 0; k_start < 32; k_start += WMMA_K) {
+            const half* p_tile = P_h + row_start * 32 + k_start;
+            const half* v_tile = Vs + k_start * d + col_start;
+            wmma::load_matrix_sync(p_frag, p_tile, 32);
+            wmma::load_matrix_sync(v_frag, v_tile, d);
+            wmma::mma_sync(o_frag, p_frag, v_frag, o_frag);
+        }
+
+        wmma::store_matrix_sync(o_tile, o_frag, d, wmma::mem_row_major);
+    }
+}
+
+__global__
+void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N, const int d,
+                       const int Tc, const int Tr, const int Bc, const int Br,
+                       const float softmax_scale, float* l, float* m, half* O) {
+    const int tx = threadIdx.x;
+    const int bx = blockIdx.x;
+    const int by = blockIdx.y;
+
+    const int qkv_offset = (bx * gridDim.y * N * d) + (by * N * d);
+    const int lm_offset = (bx * gridDim.y * N) + (by * N);
+    const int tile_size = Bc * d;
+
+    extern __shared__ __align__(16) unsigned char smem[];
+    unsigned char* cursor = smem;
+
+    half* Qs = align_ptr<half>(cursor);
+    cursor += Br * d * sizeof(half);
+    half* Ks = align_ptr<half>(cursor);
+    cursor += Bc * d * sizeof(half);
+    half* Vs = align_ptr<half>(cursor);
+    cursor += Bc * d * sizeof(half);
+    float* S = align_ptr<float>(cursor);
+    cursor += Br * Bc * sizeof(float);
+    half* P_h = align_ptr<half>(cursor);
+    cursor += Br * Bc * sizeof(half);
+    float* O_smem = align_ptr<float>(cursor);
+    cursor += Br * d * sizeof(float);
+    float* row_m = align_ptr<float>(cursor);
+    cursor += Br * sizeof(float);
+    float* row_l = align_ptr<float>(cursor);
+    cursor += Br * sizeof(float);
+    float* scale_old = align_ptr<float>(cursor);
+
+    // Tr = (N + Br - 1) / Br;
+    for (int i = 0; i < Tr; i++) {
+        const int q_tile_offset = qkv_offset + tile_size * i;
+        // block-stride loop
+        // thread 0: idx = 0, 128, 256, ..., 1920
+        // thread 1: idx = 1, 129, 257, ..., 1921
+        // ...
+        // thread 127: idx = 127, 255, 383, ..., 2047
+        // 128 threads move a Q-tile together
+        for (int idx = tx; idx < Br * d; idx += blockDim.x) {
+            Qs[idx] = Q[q_tile_offset + idx];
+            O_smem[idx] = 0.0f;
+        }
+        // init the 32 Q-rows "m, l" status
+        if (tx < Br) {
+            row_m[tx] = -INFINITY;
+            row_l[tx] = 0.0f;
+            scale_old[tx] = 0.0f;
+        }
+        __syncthreads();
+        
+        // Tc = (N + Bc - 1) / Bc;
+        for (int j = 0; j < Tc; j++) {
+            const int kv_tile_offset = qkv_offset + tile_size * j;
+            // block-stride loop
+            // thread 0: idx = 0, 128, 256, ..., 1920
+            // thread 1: idx = 1, 129, 257, ..., 1921
+            // ...
+            // thread 127: idx = 127, 255, 383, ..., 2047
+            // 128 threads move a K, V-tile together
+            for (int idx = tx; idx < Bc * d; idx += blockDim.x) {
+                Ks[idx] = K[kv_tile_offset + idx];
+                Vs[idx] = V[kv_tile_offset + idx];
+            }
+            __syncthreads();
+
+            wmma_qk_32x32(Qs, Ks, S, d, softmax_scale);
+            __syncthreads();
+
+            // only 32 threads used, each thread in charge of one row (Br × Bc)
+            if (tx < Br) {
+                const int row = tx;
+                // find max for present row
+                float tile_m = -INFINITY;
+                for (int col = 0; col < Bc; col++) {
+                    tile_m = fmaxf(tile_m, S[row * Bc + col]);
+                }
+                // merge it with history max
+                const float new_m = fmaxf(row_m[row], tile_m);
+                const float old_scale = __expf(row_m[row] - new_m);
+                float tile_l = 0.0f;
+                for (int col = 0; col < Bc; col++) {
+                    const float p = __expf(S[row * Bc + col] - new_m);
+                    P_h[row * Bc + col] = __float2half(p);
+                    tile_l += p;
+                }
+                row_l[row] = old_scale * row_l[row] + tile_l;
+                row_m[row] = new_m;
+                scale_old[row] = old_scale;
+            }
+            __syncthreads();
+
+            for (int idx = tx; idx < Br * d; idx += blockDim.x) {
+                const int row = idx / d;
+                O_smem[idx] *= scale_old[row];
+            }
+            __syncthreads();
+
+            wmma_pv_32xd(P_h, Vs, O_smem, d);
+            __syncthreads();
+        }
+
+        // 
+        const int o_tile_offset = qkv_offset + tile_size * i;
+        for (int idx = tx; idx < Br * d; idx += blockDim.x) {
+            const int row = idx / d;
+            O[o_tile_offset + idx] = __float2half(O_smem[idx] / row_l[row]);
+        }
+
+        if (tx < Br) {
+            m[lm_offset + Br * i + tx] = row_m[tx];
+            l[lm_offset + Br * i + tx] = row_m[tx] + __logf(row_l[tx]);
+        }
+        __syncthreads();
+    }
+}
+
+torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
+    const int Bc = 32;
+    const int Br = 32;
+
+    TORCH_CHECK(Q.is_cuda() && K.is_cuda() && V.is_cuda(), "Q, K, V must be CUDA tensors");
+    TORCH_CHECK(Q.is_contiguous() && K.is_contiguous() && V.is_contiguous(), "Q, K, V must be contiguous");
+    TORCH_CHECK(Q.scalar_type() == torch::kFloat16
+             && K.scalar_type() == torch::kFloat16
+             && V.scalar_type() == torch::kFloat16, "Q, K, V must be torch.float16");
+    TORCH_CHECK(Q.dim() == 4 && K.dim() == 4 && V.dim() == 4, "Q, K, V must have shape [B, nh, N, d]");
+    TORCH_CHECK(Q.sizes() == K.sizes() && Q.sizes() == V.sizes(), "Q, K, V must have the same shape");
+
+    const int B = Q.size(0);
+    const int nh = Q.size(1);
+    const int N = Q.size(2);
+    const int d = Q.size(3);
+    TORCH_CHECK(N % Br == 0 && N % Bc == 0, "N must be divisible by 32 in this kernel");
+    TORCH_CHECK(d > 0 && d <= 64 && d % 16 == 0, "d must be one of the current FP16 Tensor Core path supported multiples: 16, 32, 48, or 64");
+
+    const int Tc = (N + Bc - 1) / Bc;
+    const int Tr = (N + Br - 1) / Br;
+    const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(d));
+
+    auto O = torch::zeros_like(Q);
+    auto stats_options = Q.options().dtype(torch::kFloat32);
+    auto l = torch::zeros({B, nh, N}, stats_options);
+    auto m = torch::full({B, nh, N}, -INFINITY, stats_options);
+
+    constexpr int align_slack = 16 * 8;
+    const int sram_size =
+        (Br * d * static_cast<int>(sizeof(half))) +
+        (Bc * d * static_cast<int>(sizeof(half))) +
+        (Bc * d * static_cast<int>(sizeof(half))) +
+        (Br * Bc * static_cast<int>(sizeof(float))) +
+        (Br * Bc * static_cast<int>(sizeof(half))) +
+        (Br * d * static_cast<int>(sizeof(float))) +
+        (3 * Br * static_cast<int>(sizeof(float))) +
+        align_slack;
+
+    int max_sram_size = 0;
+    cudaDeviceGetAttribute(&max_sram_size, cudaDevAttrMaxSharedMemoryPerBlock, 0);
+    static bool printed_sram_info = false;
+    if (!printed_sram_info) {
+        printf("Tensor Core max shared memory: %d, requested shared memory: %d\n", max_sram_size, sram_size);
+        printed_sram_info = true;
+    }
+
+    dim3 grid_dim(B, nh);
+    dim3 block_dim(128);
+
+    const char* measure_env = std::getenv("MEASURE_KERNEL_TIME");
+    const bool measure_kernel_time = (measure_env != nullptr) && (measure_env[0] == '1');
+    static bool timing_configured = false;
+    static int warmup_skip = 0;
+    static int target_launches = 1;
+    static int total_launches = 0;
+    static int timed_launches = 0;
+    static double total_us = 0.0;
+    static bool printed_kernel_time = false;
+    static cudaEvent_t start_event;
+    static cudaEvent_t stop_event;
+    static bool events_ready = false;
+
+    if (measure_kernel_time && !timing_configured) {
+        warmup_skip = get_env_int("MEASURE_KERNEL_SKIP", 0);
+        target_launches = get_env_int("MEASURE_KERNEL_ITERS", 1);
+        if (target_launches < 1) {
+            target_launches = 1;
+        }
+        timing_configured = true;
+    }
+
+    const bool should_time = measure_kernel_time
+        && !printed_kernel_time
+        && total_launches >= warmup_skip
+        && timed_launches < target_launches;
+
+    if (measure_kernel_time && !events_ready) {
+        cudaEventCreate(&start_event);
+        cudaEventCreate(&stop_event);
+        events_ready = true;
+    }
+
+    if (should_time) {
+        cudaEventRecord(start_event);
+    }
+
+    nvtxRangePushA("tensor_attn_forward");
+    forward_kernel_tc<<<grid_dim, block_dim, sram_size>>>(
+        reinterpret_cast<const half*>(Q.data_ptr<at::Half>()),
+        reinterpret_cast<const half*>(K.data_ptr<at::Half>()),
+        reinterpret_cast<const half*>(V.data_ptr<at::Half>()),
+        N, d, Tc, Tr, Bc, Br, softmax_scale,
+        l.data_ptr<float>(), m.data_ptr<float>(),
+        reinterpret_cast<half*>(O.data_ptr<at::Half>())
+    );
+    nvtxRangePop();
+
+    if (should_time) {
+        cudaEventRecord(stop_event);
+        cudaEventSynchronize(stop_event);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, start_event, stop_event);
+        total_us += static_cast<double>(ms) * 1000.0;
+        timed_launches += 1;
+        if (timed_launches == target_launches) {
+            double avg_us = total_us / static_cast<double>(target_launches);
+            printf("Kernel runtime avg (forward_kernel_tc, %d launches): %.3f us\n", target_launches, avg_us);
+            printed_kernel_time = true;
+        }
+    }
+
+    if (measure_kernel_time) {
+        total_launches += 1;
+    }
+    return O;
+}
