@@ -31,7 +31,8 @@ __device__ __forceinline__ T* align_ptr(unsigned char*& ptr) {
 
 __device__ __forceinline__
 void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d,
-                   const int q_stride, const int k_stride, const float softmax_scale) {
+                   const int q_stride, const int k_stride, const int s_stride,
+                   const float softmax_scale) {
     constexpr int WMMA_M = 16;
     constexpr int WMMA_N = 16;
     constexpr int WMMA_K = 16;
@@ -64,13 +65,13 @@ void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d,
         s_frag.x[i] *= softmax_scale;
     }
 
-    float* s_tile = S + col_start * 32 + row_start;
-    wmma::store_matrix_sync(s_tile, s_frag, 32, wmma::mem_col_major);
+    float* s_tile = S + col_start * s_stride + row_start;
+    wmma::store_matrix_sync(s_tile, s_frag, s_stride, wmma::mem_col_major);
 }
 
 __device__ __forceinline__
 void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem, const int d,
-                  const int v_stride, const int o_stride) {
+                  const int p_stride, const int v_stride, const int o_stride) {
     constexpr int WMMA_M = 16;
     constexpr int WMMA_N = 16;
     constexpr int WMMA_K = 16;
@@ -97,9 +98,9 @@ void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem, const int d,
         wmma::load_matrix_sync(o_frag, o_tile, o_stride, wmma::mem_row_major);
 
         for (int k_start = 0; k_start < 32; k_start += WMMA_K) {
-            const half* p_tile = P_h + k_start * 32 + row_start;
+            const half* p_tile = P_h + k_start * p_stride + row_start;
             const half* v_tile = Vs + k_start * v_stride + col_start;
-            wmma::load_matrix_sync(p_frag, p_tile, 32);
+            wmma::load_matrix_sync(p_frag, p_tile, p_stride);
             wmma::load_matrix_sync(v_frag, v_tile, v_stride);
             wmma::mma_sync(o_frag, p_frag, v_frag, o_frag);
         }
@@ -123,6 +124,8 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
     const int k_stride = d + 8;
     const int v_stride = d + 8;
     const int o_stride = d + 4;
+    const int s_stride = Br + 4;
+    const int p_stride = Br + 8;
 
     extern __shared__ __align__(16) unsigned char smem[];
     unsigned char* cursor = smem;
@@ -134,9 +137,9 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
     half* Vs = align_ptr<half>(cursor);
     cursor += Bc * v_stride * sizeof(half);
     float* S = align_ptr<float>(cursor);
-    cursor += Br * Bc * sizeof(float);
+    cursor += Bc * s_stride * sizeof(float);
     half* P_h = align_ptr<half>(cursor);
-    cursor += Br * Bc * sizeof(half);
+    cursor += Bc * p_stride * sizeof(half);
     float* O_smem = align_ptr<float>(cursor);
     cursor += Br * o_stride * sizeof(float);
     float* row_m = align_ptr<float>(cursor);
@@ -185,7 +188,7 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
             }
             __syncthreads();
 
-            wmma_qk_32x32(Qs, Ks, S, d, q_stride, k_stride, softmax_scale);
+            wmma_qk_32x32(Qs, Ks, S, d, q_stride, k_stride, s_stride, softmax_scale);
             __syncthreads();
 
             // only 32 threads used, each thread in charge of one row (Br × Bc)
@@ -194,15 +197,15 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
                 // find max for present row
                 float tile_m = -INFINITY;
                 for (int col = 0; col < Bc; col++) {
-                    tile_m = fmaxf(tile_m, S[col * Br + row]);
+                    tile_m = fmaxf(tile_m, S[col * s_stride + row]);
                 }
                 // merge it with history max
                 const float new_m = fmaxf(row_m[row], tile_m);
                 const float old_scale = __expf(row_m[row] - new_m);
                 float tile_l = 0.0f;
                 for (int col = 0; col < Bc; col++) {
-                    const float p = __expf(S[col * Br + row] - new_m);
-                    P_h[col * Br + row] = __float2half(p);
+                    const float p = __expf(S[col * s_stride + row] - new_m);
+                    P_h[col * p_stride + row] = __float2half(p);
                     tile_l += p;
                 }
                 row_l[row] = old_scale * row_l[row] + tile_l;
@@ -218,7 +221,7 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
             }
             __syncthreads();
 
-            wmma_pv_32xd(P_h, Vs, O_smem, d, v_stride, o_stride);
+            wmma_pv_32xd(P_h, Vs, O_smem, d, p_stride, v_stride, o_stride);
             __syncthreads();
         }
 
@@ -263,6 +266,8 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     const int k_stride = d + 8;
     const int v_stride = d + 8;
     const int o_stride = d + 4;
+    const int s_stride = Br + 4;
+    const int p_stride = Br + 8;
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(d));
 
     auto O = torch::zeros_like(Q);
@@ -275,8 +280,8 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
         (Br * q_stride * static_cast<int>(sizeof(half))) +
         (Bc * k_stride * static_cast<int>(sizeof(half))) +
         (Bc * v_stride * static_cast<int>(sizeof(half))) +
-        (Br * Bc * static_cast<int>(sizeof(float))) +
-        (Br * Bc * static_cast<int>(sizeof(half))) +
+        (Bc * s_stride * static_cast<int>(sizeof(float))) +
+        (Bc * p_stride * static_cast<int>(sizeof(half))) +
         (Br * o_stride * static_cast<int>(sizeof(float))) +
         (3 * Br * static_cast<int>(sizeof(float))) +
         align_slack;
