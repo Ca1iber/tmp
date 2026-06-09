@@ -69,7 +69,8 @@ void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d,
 }
 
 __device__ __forceinline__
-void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem, const int d, const int v_stride) {
+void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem, const int d,
+                  const int v_stride, const int o_stride) {
     constexpr int WMMA_M = 16;
     constexpr int WMMA_N = 16;
     constexpr int WMMA_K = 16;
@@ -92,8 +93,8 @@ void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem, const int d, c
         wmma::fragment<wmma::matrix_b, WMMA_M, WMMA_N, WMMA_K, half, wmma::row_major> v_frag;
         wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, float> o_frag;
 
-        float* o_tile = O_smem + row_start * d + col_start;
-        wmma::load_matrix_sync(o_frag, o_tile, d, wmma::mem_row_major);
+        float* o_tile = O_smem + row_start * o_stride + col_start;
+        wmma::load_matrix_sync(o_frag, o_tile, o_stride, wmma::mem_row_major);
 
         for (int k_start = 0; k_start < 32; k_start += WMMA_K) {
             const half* p_tile = P_h + k_start * 32 + row_start;
@@ -103,7 +104,7 @@ void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem, const int d, c
             wmma::mma_sync(o_frag, p_frag, v_frag, o_frag);
         }
 
-        wmma::store_matrix_sync(o_tile, o_frag, d, wmma::mem_row_major);
+        wmma::store_matrix_sync(o_tile, o_frag, o_stride, wmma::mem_row_major);
     }
 }
 
@@ -121,6 +122,7 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
     const int q_stride = d + 8;
     const int k_stride = d + 8;
     const int v_stride = d + 8;
+    const int o_stride = d + 4;
 
     extern __shared__ __align__(16) unsigned char smem[];
     unsigned char* cursor = smem;
@@ -136,7 +138,7 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
     half* P_h = align_ptr<half>(cursor);
     cursor += Br * Bc * sizeof(half);
     float* O_smem = align_ptr<float>(cursor);
-    cursor += Br * d * sizeof(float);
+    cursor += Br * o_stride * sizeof(float);
     float* row_m = align_ptr<float>(cursor);
     cursor += Br * sizeof(float);
     float* row_l = align_ptr<float>(cursor);
@@ -156,7 +158,7 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
             const int row = idx / d;
             const int col = idx - row * d;
             Qs[row * q_stride + col] = Q[q_tile_offset + idx];
-            O_smem[idx] = 0.0f;
+            O_smem[row * o_stride + col] = 0.0f;
         }
         // init the 32 Q-rows "m, l" status
         if (tx < Br) {
@@ -211,11 +213,12 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
 
             for (int idx = tx; idx < Br * d; idx += blockDim.x) {
                 const int row = idx / d;
-                O_smem[idx] *= scale_old[row];
+                const int col = idx - row * d;
+                O_smem[row * o_stride + col] *= scale_old[row];
             }
             __syncthreads();
 
-            wmma_pv_32xd(P_h, Vs, O_smem, d, v_stride);
+            wmma_pv_32xd(P_h, Vs, O_smem, d, v_stride, o_stride);
             __syncthreads();
         }
 
@@ -223,7 +226,8 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
         const int o_tile_offset = qkv_offset + tile_size * i;
         for (int idx = tx; idx < Br * d; idx += blockDim.x) {
             const int row = idx / d;
-            O[o_tile_offset + idx] = __float2half(O_smem[idx] / row_l[row]);
+            const int col = idx - row * d;
+            O[o_tile_offset + idx] = __float2half(O_smem[row * o_stride + col] / row_l[row]);
         }
 
         if (tx < Br) {
@@ -258,6 +262,7 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     const int q_stride = d + 8;
     const int k_stride = d + 8;
     const int v_stride = d + 8;
+    const int o_stride = d + 4;
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(d));
 
     auto O = torch::zeros_like(Q);
@@ -272,7 +277,7 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
         (Bc * v_stride * static_cast<int>(sizeof(half))) +
         (Br * Bc * static_cast<int>(sizeof(float))) +
         (Br * Bc * static_cast<int>(sizeof(half))) +
-        (Br * d * static_cast<int>(sizeof(float))) +
+        (Br * o_stride * static_cast<int>(sizeof(float))) +
         (3 * Br * static_cast<int>(sizeof(float))) +
         align_slack;
 
