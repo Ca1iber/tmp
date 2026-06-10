@@ -30,6 +30,22 @@ __device__ __forceinline__ T* align_ptr(unsigned char*& ptr) {
 }
 
 __device__ __forceinline__
+void copy_half_tile_8b(half* smem_tile, const int smem_stride,
+                       const half* gmem_tile, const int rows, const int d) {
+    constexpr int kElemsPerCopy = sizeof(int2) / sizeof(half);
+    const int vec_count = rows * d / kElemsPerCopy;
+
+    // global tile 是 compact row-major，shared tile 是 padded row-major；每次搬 8B。
+    for (int vec_idx = threadIdx.x; vec_idx < vec_count; vec_idx += blockDim.x) {
+        const int elem = vec_idx * kElemsPerCopy;
+        const int row = elem / d;
+        const int col = elem - row * d;
+        const int2 value = *reinterpret_cast<const int2*>(gmem_tile + elem);
+        *reinterpret_cast<int2*>(smem_tile + row * smem_stride + col) = value;
+    }
+}
+
+__device__ __forceinline__
 void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d,
                    const int q_stride, const int k_stride, const int s_stride,
                    const float softmax_scale) {
@@ -151,16 +167,11 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
     // Tr = (N + Br - 1) / Br;
     for (int i = 0; i < Tr; i++) {
         const int q_tile_offset = qkv_offset + tile_size * i;
-        // block-stride loop
-        // thread 0: idx = 0, 128, 256, ..., 1920
-        // thread 1: idx = 1, 129, 257, ..., 1921
-        // ...
-        // thread 127: idx = 127, 255, 383, ..., 2047
-        // 128 threads move a Q-tile together
+        // Q 从 compact global 搬到 padded shared；O_smem 单独清零，避免破坏 8B copy。
+        copy_half_tile_8b(Qs, q_stride, Q + q_tile_offset, Br, d);
         for (int idx = tx; idx < Br * d; idx += blockDim.x) {
             const int row = idx / d;
             const int col = idx - row * d;
-            Qs[row * q_stride + col] = Q[q_tile_offset + idx];
             O_smem[row * o_stride + col] = 0.0f;
         }
         // init the 32 Q-rows "m, l" status
@@ -174,18 +185,9 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
         // Tc = (N + Bc - 1) / Bc;
         for (int j = 0; j < Tc; j++) {
             const int kv_tile_offset = qkv_offset + tile_size * j;
-            // block-stride loop
-            // thread 0: idx = 0, 128, 256, ..., 1920
-            // thread 1: idx = 1, 129, 257, ..., 1921
-            // ...
-            // thread 127: idx = 127, 255, 383, ..., 2047
-            // 128 threads move a K, V-tile together
-            for (int idx = tx; idx < Bc * d; idx += blockDim.x) {
-                const int row = idx / d;
-                const int col = idx - row * d;
-                Ks[row * k_stride + col] = K[kv_tile_offset + idx];
-                Vs[row * v_stride + col] = V[kv_tile_offset + idx];
-            }
+            // K/V 从 compact global tile 搬到 padded shared tile；8B copy 降低 staging 指令数。
+            copy_half_tile_8b(Ks, k_stride, K + kv_tile_offset, Bc, d);
+            copy_half_tile_8b(Vs, v_stride, V + kv_tile_offset, Bc, d);
             __syncthreads();
 
             wmma_qk_32x32(Qs, Ks, S, d, q_stride, k_stride, s_stride, softmax_scale);
