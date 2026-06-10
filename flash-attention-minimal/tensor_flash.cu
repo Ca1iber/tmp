@@ -29,18 +29,20 @@ __device__ __forceinline__ T* align_ptr(unsigned char*& ptr) {
     return out;
 }
 
+template <int D>
 __device__ __forceinline__
 void copy_half_tile_32b(half* smem_tile, const int smem_stride,
-                        const half* gmem_tile, const int rows, const int d) {
+                        const half* gmem_tile, const int rows) {
     constexpr int kElemsPerCopy = sizeof(int4) / sizeof(half);
     constexpr int kElemsPerChunk = 2 * kElemsPerCopy;
-    const int chunk_count = rows * d / kElemsPerChunk;
+    constexpr int kChunksPerRow = D / kElemsPerChunk;
+    const int chunk_count = rows * kChunksPerRow;
 
     // 每个 loop iteration 搬 32B；实际由两次 16B vector load/store 组成。
     for (int chunk_idx = threadIdx.x; chunk_idx < chunk_count; chunk_idx += blockDim.x) {
-        const int elem = chunk_idx * kElemsPerChunk;
-        const int row = elem / d;
-        const int col = elem - row * d;
+        const int row = chunk_idx / kChunksPerRow;
+        const int col = (chunk_idx - row * kChunksPerRow) * kElemsPerChunk;
+        const int elem = row * D + col;
         const int4 value0 = *reinterpret_cast<const int4*>(gmem_tile + elem);
         const int4 value1 = *reinterpret_cast<const int4*>(gmem_tile + elem + kElemsPerCopy);
         half* smem_ptr = smem_tile + row * smem_stride + col;
@@ -49,8 +51,9 @@ void copy_half_tile_32b(half* smem_tile, const int smem_stride,
     }
 }
 
+template <int D>
 __device__ __forceinline__
-void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d,
+void wmma_qk_32x32(const half* Qs, const half* Ks, float* S,
                    const int q_stride, const int k_stride, const int s_stride,
                    const float softmax_scale) {
     constexpr int WMMA_M = 16;
@@ -73,7 +76,7 @@ void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d,
 
     wmma::fill_fragment(s_frag, 0.0f);
     // k_start = 0, 16, 32, 48
-    for (int k_start = 0; k_start < d; k_start += WMMA_K) {
+    for (int k_start = 0; k_start < D; k_start += WMMA_K) {
         const half* q_tile = Qs + row_start * q_stride + k_start;
         const half* k_tile = Ks + col_start * k_stride + k_start;
         wmma::load_matrix_sync(a_frag, q_tile, q_stride);
@@ -89,8 +92,9 @@ void wmma_qk_32x32(const half* Qs, const half* Ks, float* S, const int d,
     wmma::store_matrix_sync(s_tile, s_frag, s_stride, wmma::mem_col_major);
 }
 
+template <int D>
 __device__ __forceinline__
-void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem, const int d,
+void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem,
                   const int p_stride, const int v_stride, const int o_stride) {
     constexpr int WMMA_M = 16;
     constexpr int WMMA_N = 16;
@@ -101,8 +105,8 @@ void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem, const int d,
         return;
     }
 
-    const int n_tiles = d >> 4;
-    const int total_tiles = 2 * n_tiles;
+    constexpr int n_tiles = D >> 4;
+    constexpr int total_tiles = 2 * n_tiles;
 
     for (int tile_idx = warp_id; tile_idx < total_tiles; tile_idx += 4) {
         const int tile_m = tile_idx / n_tiles;
@@ -129,23 +133,26 @@ void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem, const int d,
     }
 }
 
-__global__
-void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N, const int d,
-                       const int Tc, const int Tr, const int Bc, const int Br,
-                       const float softmax_scale, float* l, float* m, half* O) {
+template <int D>
+__device__ __forceinline__
+void forward_kernel_tc_body(const half* Q, const half* K, const half* V, const int N,
+                            const int Tc, const int Tr, const float softmax_scale,
+                            float* l, float* m, half* O) {
+    constexpr int Bc = 32;
+    constexpr int Br = 32;
     const int tx = threadIdx.x;
     const int bx = blockIdx.x;
     const int by = blockIdx.y;
 
-    const int qkv_offset = (bx * gridDim.y * N * d) + (by * N * d);
+    const int qkv_offset = (bx * gridDim.y * N * D) + (by * N * D);
     const int lm_offset = (bx * gridDim.y * N) + (by * N);
-    const int tile_size = Bc * d;
-    const int q_stride = d + 8;
-    const int k_stride = d + 8;
-    const int v_stride = d + 8;
-    const int o_stride = d + 4;
-    const int s_stride = Br + 4;
-    const int p_stride = Br + 8;
+    constexpr int tile_size = Bc * D;
+    constexpr int q_stride = D + 8;
+    constexpr int k_stride = D + 8;
+    constexpr int v_stride = D + 8;
+    constexpr int o_stride = D + 4;
+    constexpr int s_stride = Br + 4;
+    constexpr int p_stride = Br + 8;
 
     extern __shared__ __align__(16) unsigned char smem[];
     unsigned char* cursor = smem;
@@ -172,10 +179,10 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
     for (int i = 0; i < Tr; i++) {
         const int q_tile_offset = qkv_offset + tile_size * i;
         // Q 从 compact global 搬到 padded shared；O_smem 单独清零，避免破坏 32B copy。
-        copy_half_tile_32b(Qs, q_stride, Q + q_tile_offset, Br, d);
-        for (int idx = tx; idx < Br * d; idx += blockDim.x) {
-            const int row = idx / d;
-            const int col = idx - row * d;
+        copy_half_tile_32b<D>(Qs, q_stride, Q + q_tile_offset, Br);
+        for (int idx = tx; idx < Br * D; idx += blockDim.x) {
+            const int row = idx / D;
+            const int col = idx - row * D;
             O_smem[row * o_stride + col] = 0.0f;
         }
         // init the 32 Q-rows "m, l" status
@@ -190,11 +197,11 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
         for (int j = 0; j < Tc; j++) {
             const int kv_tile_offset = qkv_offset + tile_size * j;
             // K/V 从 compact global tile 搬到 padded shared tile；32B copy 降低 staging loop 开销。
-            copy_half_tile_32b(Ks, k_stride, K + kv_tile_offset, Bc, d);
-            copy_half_tile_32b(Vs, v_stride, V + kv_tile_offset, Bc, d);
+            copy_half_tile_32b<D>(Ks, k_stride, K + kv_tile_offset, Bc);
+            copy_half_tile_32b<D>(Vs, v_stride, V + kv_tile_offset, Bc);
             __syncthreads();
 
-            wmma_qk_32x32(Qs, Ks, S, d, q_stride, k_stride, s_stride, softmax_scale);
+            wmma_qk_32x32<D>(Qs, Ks, S, q_stride, k_stride, s_stride, softmax_scale);
             __syncthreads();
 
             // only 32 threads used, each thread in charge of one row (Br × Bc)
@@ -220,22 +227,22 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
             }
             __syncthreads();
 
-            for (int idx = tx; idx < Br * d; idx += blockDim.x) {
-                const int row = idx / d;
-                const int col = idx - row * d;
+            for (int idx = tx; idx < Br * D; idx += blockDim.x) {
+                const int row = idx / D;
+                const int col = idx - row * D;
                 O_smem[row * o_stride + col] *= scale_old[row];
             }
             __syncthreads();
 
-            wmma_pv_32xd(P_h, Vs, O_smem, d, p_stride, v_stride, o_stride);
+            wmma_pv_32xd<D>(P_h, Vs, O_smem, p_stride, v_stride, o_stride);
             __syncthreads();
         }
 
         // 
         const int o_tile_offset = qkv_offset + tile_size * i;
-        for (int idx = tx; idx < Br * d; idx += blockDim.x) {
-            const int row = idx / d;
-            const int col = idx - row * d;
+        for (int idx = tx; idx < Br * D; idx += blockDim.x) {
+            const int row = idx / D;
+            const int col = idx - row * D;
             O[o_tile_offset + idx] = __float2half(O_smem[row * o_stride + col] / row_l[row]);
         }
 
@@ -244,6 +251,29 @@ void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N,
             l[lm_offset + Br * i + tx] = row_m[tx] + __logf(row_l[tx]);
         }
         __syncthreads();
+    }
+}
+
+__global__
+void forward_kernel_tc(const half* Q, const half* K, const half* V, const int N, const int d,
+                       const int Tc, const int Tr, const int Bc, const int Br,
+                       const float softmax_scale, float* l, float* m, half* O) {
+    (void)Bc;
+    (void)Br;
+
+    switch (d) {
+    case 16:
+        forward_kernel_tc_body<16>(Q, K, V, N, Tc, Tr, softmax_scale, l, m, O);
+        break;
+    case 32:
+        forward_kernel_tc_body<32>(Q, K, V, N, Tc, Tr, softmax_scale, l, m, O);
+        break;
+    case 48:
+        forward_kernel_tc_body<48>(Q, K, V, N, Tc, Tr, softmax_scale, l, m, O);
+        break;
+    case 64:
+        forward_kernel_tc_body<64>(Q, K, V, N, Tc, Tr, softmax_scale, l, m, O);
+        break;
     }
 }
 
