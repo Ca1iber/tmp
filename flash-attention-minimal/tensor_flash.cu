@@ -61,10 +61,6 @@ void wmma_qk_32x32(const half* Qs, const half* Ks, float* S,
     constexpr int WMMA_K = 16;
 
     const int warp_id = threadIdx.x >> 5;
-    if (warp_id >= 4) {
-        return;
-    }
-
     const int tile_m = warp_id >> 1;
     const int tile_n = warp_id & 1;
     const int row_start = tile_m * WMMA_M;
@@ -95,16 +91,14 @@ void wmma_qk_32x32(const half* Qs, const half* Ks, float* S,
 template <int D>
 __device__ __forceinline__
 void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem,
+                  const float* scale_old,
                   const int p_stride, const int v_stride, const int o_stride) {
     constexpr int WMMA_M = 16;
     constexpr int WMMA_N = 16;
     constexpr int WMMA_K = 16;
 
     const int warp_id = threadIdx.x >> 5;
-    if (warp_id >= 4) {
-        return;
-    }
-
+    const int lane = threadIdx.x & 31;
     constexpr int n_tiles = D >> 4;
     constexpr int total_tiles = 2 * n_tiles;
 
@@ -119,6 +113,12 @@ void wmma_pv_32xd(const half* P_h, const half* Vs, float* O_smem,
         wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, float> o_frag;
 
         float* o_tile = O_smem + row_start * o_stride + col_start;
+        for (int elem = lane; elem < WMMA_M * WMMA_N; elem += 32) {
+            const int row = elem / WMMA_N;
+            const int col = elem - row * WMMA_N;
+            O_smem[(row_start + row) * o_stride + col_start + col] *= scale_old[row_start + row];
+        }
+        __syncwarp();
         wmma::load_matrix_sync(o_frag, o_tile, o_stride, wmma::mem_row_major);
 
         for (int k_start = 0; k_start < 32; k_start += WMMA_K) {
@@ -227,14 +227,7 @@ void forward_kernel_tc_body(const half* Q, const half* K, const half* V, const i
             }
             __syncthreads();
 
-            for (int idx = tx; idx < Br * D; idx += blockDim.x) {
-                const int row = idx / D;
-                const int col = idx - row * D;
-                O_smem[row * o_stride + col] *= scale_old[row];
-            }
-            __syncthreads();
-
-            wmma_pv_32xd<D>(P_h, Vs, O_smem, p_stride, v_stride, o_stride);
+            wmma_pv_32xd<D>(P_h, Vs, O_smem, scale_old, p_stride, v_stride, o_stride);
             __syncthreads();
         }
 
