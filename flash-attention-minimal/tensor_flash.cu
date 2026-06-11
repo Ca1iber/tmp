@@ -141,11 +141,12 @@ void forward_kernel_tc_body(const half* Q, const half* K, const half* V, const i
     constexpr int Bc = 32;
     constexpr int Br = 32;
     const int tx = threadIdx.x;
-    const int bx = blockIdx.x;
-    const int by = blockIdx.y;
+    const int q_block = blockIdx.x;
+    const int head = blockIdx.y;
+    const int batch = blockIdx.z;
 
-    const int qkv_offset = (bx * gridDim.y * N * D) + (by * N * D);
-    const int lm_offset = (bx * gridDim.y * N) + (by * N);
+    const int qkv_offset = ((batch * gridDim.y + head) * N * D);
+    const int lm_offset = ((batch * gridDim.y + head) * N);
     constexpr int tile_size = Bc * D;
     constexpr int q_stride = D + 8;
     constexpr int k_stride = D + 8;
@@ -175,75 +176,70 @@ void forward_kernel_tc_body(const half* Q, const half* K, const half* V, const i
     cursor += Br * sizeof(float);
     float* scale_old = align_ptr<float>(cursor);
 
-    // Tr = (N + Br - 1) / Br;
-    for (int i = 0; i < Tr; i++) {
-        const int q_tile_offset = qkv_offset + tile_size * i;
-        // Q 从 compact global 搬到 padded shared；O_smem 单独清零，避免破坏 32B copy。
-        copy_half_tile_32b<D>(Qs, q_stride, Q + q_tile_offset, Br);
-        for (int idx = tx; idx < Br * D; idx += blockDim.x) {
-            const int row = idx / D;
-            const int col = idx - row * D;
-            O_smem[row * o_stride + col] = 0.0f;
-        }
-        // init the 32 Q-rows "m, l" status
-        if (tx < Br) {
-            row_m[tx] = -INFINITY;
-            row_l[tx] = 0.0f;
-            scale_old[tx] = 0.0f;
-        }
+    const int q_tile_offset = qkv_offset + tile_size * q_block;
+    // Q 从 compact global 搬到 padded shared；O_smem 单独清零，避免破坏 32B copy。
+    copy_half_tile_32b<D>(Qs, q_stride, Q + q_tile_offset, Br);
+    for (int idx = tx; idx < Br * D; idx += blockDim.x) {
+        const int row = idx / D;
+        const int col = idx - row * D;
+        O_smem[row * o_stride + col] = 0.0f;
+    }
+    // init the 32 Q-rows "m, l" status
+    if (tx < Br) {
+        row_m[tx] = -INFINITY;
+        row_l[tx] = 0.0f;
+        scale_old[tx] = 0.0f;
+    }
+    __syncthreads();
+    
+    // Tc = (N + Bc - 1) / Bc;
+    for (int j = 0; j < Tc; j++) {
+        const int kv_tile_offset = qkv_offset + tile_size * j;
+        // K/V 从 compact global tile 搬到 padded shared tile；32B copy 降低 staging loop 开销。
+        copy_half_tile_32b<D>(Ks, k_stride, K + kv_tile_offset, Bc);
+        copy_half_tile_32b<D>(Vs, v_stride, V + kv_tile_offset, Bc);
         __syncthreads();
-        
-        // Tc = (N + Bc - 1) / Bc;
-        for (int j = 0; j < Tc; j++) {
-            const int kv_tile_offset = qkv_offset + tile_size * j;
-            // K/V 从 compact global tile 搬到 padded shared tile；32B copy 降低 staging loop 开销。
-            copy_half_tile_32b<D>(Ks, k_stride, K + kv_tile_offset, Bc);
-            copy_half_tile_32b<D>(Vs, v_stride, V + kv_tile_offset, Bc);
-            __syncthreads();
 
-            wmma_qk_32x32<D>(Qs, Ks, S, q_stride, k_stride, s_stride, softmax_scale);
-            __syncthreads();
+        wmma_qk_32x32<D>(Qs, Ks, S, q_stride, k_stride, s_stride, softmax_scale);
+        __syncthreads();
 
-            // only 32 threads used, each thread in charge of one row (Br × Bc)
-            if (tx < Br) {
-                const int row = tx;
-                // find max for present row
-                float tile_m = -INFINITY;
-                for (int col = 0; col < Bc; col++) {
-                    tile_m = fmaxf(tile_m, S[col * s_stride + row]);
-                }
-                // merge it with history max
-                const float new_m = fmaxf(row_m[row], tile_m);
-                const float old_scale = __expf(row_m[row] - new_m);
-                float tile_l = 0.0f;
-                for (int col = 0; col < Bc; col++) {
-                    const float p = __expf(S[col * s_stride + row] - new_m);
-                    P_h[col * p_stride + row] = __float2half(p);
-                    tile_l += p;
-                }
-                row_l[row] = old_scale * row_l[row] + tile_l;
-                row_m[row] = new_m;
-                scale_old[row] = old_scale;
+        // only 32 threads used, each thread in charge of one row (Br × Bc)
+        if (tx < Br) {
+            const int row = tx;
+            // find max for present row
+            float tile_m = -INFINITY;
+            for (int col = 0; col < Bc; col++) {
+                tile_m = fmaxf(tile_m, S[col * s_stride + row]);
             }
-            __syncthreads();
-
-            wmma_pv_32xd<D>(P_h, Vs, O_smem, scale_old, p_stride, v_stride, o_stride);
-            __syncthreads();
-        }
-
-        // 
-        const int o_tile_offset = qkv_offset + tile_size * i;
-        for (int idx = tx; idx < Br * D; idx += blockDim.x) {
-            const int row = idx / D;
-            const int col = idx - row * D;
-            O[o_tile_offset + idx] = __float2half(O_smem[row * o_stride + col] / row_l[row]);
-        }
-
-        if (tx < Br) {
-            m[lm_offset + Br * i + tx] = row_m[tx];
-            l[lm_offset + Br * i + tx] = row_m[tx] + __logf(row_l[tx]);
+            // merge it with history max
+            const float new_m = fmaxf(row_m[row], tile_m);
+            const float old_scale = __expf(row_m[row] - new_m);
+            float tile_l = 0.0f;
+            for (int col = 0; col < Bc; col++) {
+                const float p = __expf(S[col * s_stride + row] - new_m);
+                P_h[col * p_stride + row] = __float2half(p);
+                tile_l += p;
+            }
+            row_l[row] = old_scale * row_l[row] + tile_l;
+            row_m[row] = new_m;
+            scale_old[row] = old_scale;
         }
         __syncthreads();
+
+        wmma_pv_32xd<D>(P_h, Vs, O_smem, scale_old, p_stride, v_stride, o_stride);
+        __syncthreads();
+    }
+
+    const int o_tile_offset = qkv_offset + tile_size * q_block;
+    for (int idx = tx; idx < Br * D; idx += blockDim.x) {
+        const int row = idx / D;
+        const int col = idx - row * D;
+        O[o_tile_offset + idx] = __float2half(O_smem[row * o_stride + col] / row_l[row]);
+    }
+
+    if (tx < Br) {
+        m[lm_offset + Br * q_block + tx] = row_m[tx];
+        l[lm_offset + Br * q_block + tx] = row_m[tx] + __logf(row_l[tx]);
     }
 }
 
@@ -323,7 +319,7 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
         printed_sram_info = true;
     }
 
-    dim3 grid_dim(B, nh);
+    dim3 grid_dim(Tr, nh, B);
     dim3 block_dim(128);
 
     const char* measure_env = std::getenv("MEASURE_KERNEL_TIME");
