@@ -4,8 +4,8 @@ os.environ["TORCH_CUDA_ARCH_LIST"] = "8.6"
 
 import shutil
 import subprocess
+import sys
 import warnings
-from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -15,6 +15,7 @@ from torch.utils.cpp_extension import load
 
 
 warnings.filterwarnings("ignore", category=FutureWarning)
+sys.stdout.reconfigure(line_buffering=True)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -57,15 +58,15 @@ def print_tensor_core_usage(module):
 
 print_tensor_core_usage(tensor_attn)
 
-batch_size = 16
-n_head = 12
-seq_len = 64
-head_embd = 64
+SHAPES = [
+    (16, 12, 64, 64),
+    (512, 12, 64, 64),
+    (16, 12, 512, 64),
+    (512, 12, 512, 64),
+]
 
-q = torch.randn(batch_size, n_head, seq_len, head_embd, device="cuda", dtype=torch.float16)
-k = torch.randn(batch_size, n_head, seq_len, head_embd, device="cuda", dtype=torch.float16)
-v = torch.randn(batch_size, n_head, seq_len, head_embd, device="cuda", dtype=torch.float16)
-print(f"dtype: {q.dtype}")
+SEPARATOR = "*" * 73
+MATH_MAX_ATTENTION_ELEMENTS = 1_000_000_000
 
 start = torch.cuda.Event(enable_timing=True)
 end = torch.cuda.Event(enable_timing=True)
@@ -92,15 +93,27 @@ def benchmark(label, fn):
 
 
 def sdpa_backend_context(backend):
-    if backend is None:
-        return nullcontext()
     try:
         return sdpa_kernel(backends=[backend])
     except TypeError:
         return sdpa_kernel(backend)
 
 
-def benchmark_sdpa(label, backend=None):
+def benchmark_sdpa(backend_name, q, k, v):
+    backend = getattr(SDPBackend, backend_name, None)
+    label = f"PyTorch SDPA {backend_name}"
+    if backend is None:
+        print(f"{label}: unavailable")
+        return backend_name, None
+    if backend_name == "MATH":
+        attention_elements = q.shape[0] * q.shape[1] * q.shape[2] * k.shape[2]
+        if attention_elements > MATH_MAX_ATTENTION_ELEMENTS:
+            print(
+                f"{label}: skipped "
+                f"(attention matrix has {attention_elements:,} elements)"
+            )
+            return backend_name, None
+
     def run_sdpa():
         with sdpa_backend_context(backend):
             return F.scaled_dot_product_attention(q, k, v)
@@ -108,29 +121,43 @@ def benchmark_sdpa(label, backend=None):
     try:
         avg_us = benchmark(label, run_sdpa)
     except Exception as exc:
-        print(f"{label}: unavailable ({exc})")
-        return None
+        message = str(exc).splitlines()[0]
+        if len(message) > 160:
+            message = message[:160] + "..."
+        print(f"{label}: unavailable ({message})")
+        return backend_name, None
     torch.cuda.synchronize()
-    return avg_us
+    return backend_name, avg_us
 
 
-tensor_avg = benchmark("Tensor attention wall time", lambda: tensor_attn.forward(q, k, v))
+def run_shape(batch_size, n_head, seq_len, head_embd):
+    print(
+        "shape: "
+        f"batch_size={batch_size}, n_head={n_head}, "
+        f"seq_len={seq_len}, head_embd={head_embd}"
+    )
 
-sdpa_default = benchmark_sdpa("PyTorch SDPA default")
-sdpa_results = [("default", sdpa_default)]
+    q = torch.randn(batch_size, n_head, seq_len, head_embd, device="cuda", dtype=torch.float16)
+    k = torch.randn(batch_size, n_head, seq_len, head_embd, device="cuda", dtype=torch.float16)
+    v = torch.randn(batch_size, n_head, seq_len, head_embd, device="cuda", dtype=torch.float16)
+    print(f"dtype: {q.dtype}")
 
-for backend_name in [
-    "FLASH_ATTENTION",
-    "EFFICIENT_ATTENTION",
-    "CUDNN_ATTENTION",
-    "MATH",
-]:
-    backend = getattr(SDPBackend, backend_name, None)
-    if backend is None:
-        continue
-    avg_us = benchmark_sdpa(f"PyTorch SDPA {backend_name}", backend)
-    sdpa_results.append((backend_name, avg_us))
+    tensor_avg = benchmark("Tensor attention wall time", lambda: tensor_attn.forward(q, k, v))
 
-for label, avg_us in sdpa_results:
-    if avg_us is not None:
-        print(f"Speedup vs PyTorch SDPA {label}: {avg_us / tensor_avg:.2f}x")
+    sdpa_results = [
+        benchmark_sdpa("FLASH_ATTENTION", q, k, v),
+        benchmark_sdpa("MATH", q, k, v),
+    ]
+
+    for label, avg_us in sdpa_results:
+        if avg_us is not None:
+            print(f"Speedup vs PyTorch SDPA {label}: {avg_us / tensor_avg:.2f}x")
+
+    del q, k, v
+    torch.cuda.synchronize()
+
+
+for shape_idx, shape in enumerate(SHAPES):
+    if shape_idx > 0:
+        print(f"\n{SEPARATOR}\n")
+    run_shape(*shape)

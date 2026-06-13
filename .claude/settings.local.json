@@ -8,7 +8,16 @@
       "Read(//c/Users/Calibrum/anaconda3/envs/**)",
       "Read(//c/Users/Calibrum/**)",
       "PowerShell(Get-ChildItem \"HKLM:\\\\SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts\" | Where-Object { $_.Name -match \"Cascadia\" }; Get-ChildItem \"HKCU:\\\\SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts\" | Where-Object { $_.Name -match \"Cascadia\" })",
-      "Bash(bash *)"
+      "Bash(bash *)",
+      "Bash(git *)",
+      "Read(//tmp/**)",
+      "Bash(unzip -o \"/mnt/c/Users/Calibrum/Desktop/cuda/user-profile.skill\")",
+      "Bash(python3 *)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Bash(TERM=dumb codex --help)",
+      "Bash(curl -s https://raw.githubusercontent.com/openai/codex/main/README.md)",
+      "Bash(curl -sL \"https://github.com/openai/codex\")",
+      "WebSearch"
     ]
   }
 }

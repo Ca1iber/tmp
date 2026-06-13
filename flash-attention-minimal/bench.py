@@ -11,7 +11,6 @@ import warnings
 # FutureWarning. The benchmark output is easier to read without those warnings.
 warnings.filterwarnings('ignore', category=FutureWarning)
 
-from contextlib import nullcontext
 import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -87,22 +86,21 @@ def benchmark(label, fn):
 
 
 def sdpa_backend_context(backend):
-    """
-    Compatibility wrapper for SDPA backend selection across PyTorch versions.
-
-    Newer versions accept sdpa_kernel(backends=[...]); older versions accept a
-    single backend argument. backend=None uses PyTorch's default dispatch policy.
-    """
-    if backend is None:
-        return nullcontext()
+    """Compatibility wrapper for forced SDPA backend selection."""
     try:
         return sdpa_kernel(backends=[backend])
     except TypeError:
         return sdpa_kernel(backend)
 
 
-def benchmark_sdpa(label, backend=None):
+def benchmark_sdpa(backend_name):
     """Benchmark PyTorch scaled_dot_product_attention with one backend."""
+    backend = getattr(SDPBackend, backend_name, None)
+    label = f"PyTorch SDPA {backend_name}"
+    if backend is None:
+        print(f"{label}: unavailable")
+        return backend_name, None
+
     def run_sdpa():
         with sdpa_backend_context(backend):
             return F.scaled_dot_product_attention(q, k, v)
@@ -110,34 +108,25 @@ def benchmark_sdpa(label, backend=None):
     try:
         avg_us = benchmark(label, run_sdpa)
     except Exception as exc:
-        print(f"{label}: unavailable ({exc})")
-        return None
+        message = str(exc).splitlines()[0]
+        if len(message) > 160:
+            message = message[:160] + "..."
+        print(f"{label}: unavailable ({message})")
+        return backend_name, None
     torch.cuda.synchronize()
-    return avg_us
+    return backend_name, avg_us
 
 
-# Measure this repo's kernel first, then compare PyTorch SDPA backends against it.
+# Measure this repo's kernel first, then compare selected PyTorch SDPA backends.
 # For avg_us / minimal_avg:
 #   > 1 means the current kernel is faster than that PyTorch backend.
 #   < 1 means the current kernel is slower than that PyTorch backend.
 minimal_avg = benchmark("Minimal attention", lambda: minimal_attn.forward(q, k, v))
 
-sdpa_default = benchmark_sdpa("PyTorch SDPA default")
-sdpa_results = [("default", sdpa_default)]
-
-# Force each PyTorch SDPA backend when available. Backend availability depends on
-# the PyTorch/CUDA/cuDNN versions, GPU architecture, and input shape.
-for backend_name in [
-    "FLASH_ATTENTION",
-    "EFFICIENT_ATTENTION",
-    "CUDNN_ATTENTION",
-    "MATH",
-]:
-    backend = getattr(SDPBackend, backend_name, None)
-    if backend is None:
-        continue
-    avg_us = benchmark_sdpa(f"PyTorch SDPA {backend_name}", backend)
-    sdpa_results.append((backend_name, avg_us))
+sdpa_results = [
+    benchmark_sdpa("FLASH_ATTENTION"),
+    benchmark_sdpa("MATH"),
+]
 
 for label, avg_us in sdpa_results:
     if avg_us is not None:

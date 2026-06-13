@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 
 using namespace nvcuda;
 
@@ -313,10 +314,17 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
 
     int max_sram_size = 0;
     cudaDeviceGetAttribute(&max_sram_size, cudaDevAttrMaxSharedMemoryPerBlock, 0);
-    static bool printed_sram_info = false;
-    if (!printed_sram_info) {
+    static int last_sram_B = -1;
+    static int last_sram_nh = -1;
+    static int last_sram_N = -1;
+    static int last_sram_d = -1;
+    if (last_sram_B != B || last_sram_nh != nh || last_sram_N != N || last_sram_d != d) {
         printf("Tensor Core max shared memory: %d, requested shared memory: %d\n", max_sram_size, sram_size);
-        printed_sram_info = true;
+        fflush(stdout);
+        last_sram_B = B;
+        last_sram_nh = nh;
+        last_sram_N = N;
+        last_sram_d = d;
     }
 
     dim3 grid_dim(Tr, nh, B);
@@ -334,6 +342,25 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     static cudaEvent_t start_event;
     static cudaEvent_t stop_event;
     static bool events_ready = false;
+    static int last_timing_B = -1;
+    static int last_timing_nh = -1;
+    static int last_timing_N = -1;
+    static int last_timing_d = -1;
+
+    if (measure_kernel_time
+        && (last_timing_B != B || last_timing_nh != nh || last_timing_N != N || last_timing_d != d)) {
+        timing_configured = false;
+        warmup_skip = 0;
+        target_launches = 1;
+        total_launches = 0;
+        timed_launches = 0;
+        total_us = 0.0;
+        printed_kernel_time = false;
+        last_timing_B = B;
+        last_timing_nh = nh;
+        last_timing_N = N;
+        last_timing_d = d;
+    }
 
     if (measure_kernel_time && !timing_configured) {
         warmup_skip = get_env_int("MEASURE_KERNEL_SKIP", 0);
@@ -380,6 +407,7 @@ torch::Tensor forward(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
         if (timed_launches == target_launches) {
             double avg_us = total_us / static_cast<double>(target_launches);
             printf("Kernel runtime avg (forward_kernel_tc, %d launches): %.3f us\n", target_launches, avg_us);
+            fflush(stdout);
             printed_kernel_time = true;
         }
     }

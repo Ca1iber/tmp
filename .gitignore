@@ -1,2 +1,8 @@
 *.ncu-rep
 verify_fa2.py
+v9-v12.md
+flash-attention-minimal/tensor_core_demo
+WORKFLOW.md
+tensor_verify_fa2.py
+v4.4-v4.6.md
+*guide.md
